@@ -16,9 +16,11 @@ import (
 	"9router/proxy/internal/config"
 	"9router/proxy/internal/db"
 	"9router/proxy/internal/handlers/chat"
+	"9router/proxy/internal/headroom"
 	"9router/proxy/internal/providers"
 	"9router/proxy/internal/proxy/executor"
 	"9router/proxy/internal/proxy/oauth"
+	"9router/proxy/internal/qodercheckin"
 	"9router/proxy/internal/schedule"
 	"9router/proxy/internal/shutdown"
 	"9router/proxy/internal/updater"
@@ -95,6 +97,11 @@ func ProvideServer(p ServerParams) *http.Server {
 		IdleTimeout:       serverIdleTimeout,
 		MaxHeaderBytes:    serverMaxHeaderBytes,
 	}
+	// stopAudit is set in OnStart (the audit trail starts only once the
+	// database is up) and called in OnStop, after the HTTP server has
+	// stopped, so the requests that were just served still drain into the
+	// log.
+	var stopAudit func()
 
 	p.Lifecycle.Append(fx.Hook{
 		OnStart: func(ctx context.Context) error {
@@ -110,6 +117,8 @@ func ProvideServer(p ServerParams) *http.Server {
 			catalogPath := filepath.Join(filepath.Dir(p.Config.DatabasePath), "model-catalog.json")
 			providers.StartBackgroundCatalogSync(shutdown.Context(), nil, catalogPath)
 			oauth.StartBackgroundRefresh(shutdown.Context(), p.Repo)
+			// Claim Qoder daily credits on boot and every 30 minutes.
+			startQoderCheckin(shutdown.Context(), p.Repo, config.ResolveDataDir())
 			db.StartRetentionLoop(shutdown.Context(), p.Repo, db.DefaultRequestDetailRetention)
 			// The Gemini Web session cookie is renewed by the site every few
 			// minutes, and the renewed value is what keeps a signed-in
@@ -119,6 +128,12 @@ func ProvideServer(p ServerParams) *http.Server {
 			startAutoPingScheduler(shutdown.Context(), p.Repo, p.ChatHandler)
 			startModelHealthScheduler(shutdown.Context(), p.Repo, p.ChatHandler)
 			startUptimeHeartbeat(shutdown.Context(), p.Repo)
+			startHeadroomOnBoot(p.Repo, config.ResolveDataDir())
+			// The tamper-evident audit trail: one writer goroutine, a bounded
+			// queue, and the retention sweeper when a window is configured.
+			// It is started here rather than in a provider because it must run
+			// before the server accepts traffic but after the database is up.
+			stopAudit = startAuditTrail(p.Repo)
 
 			log.Printf("9router-go Proxy (%s) starting on port %d", updater.CurrentVersion, p.Config.Port)
 
@@ -158,6 +173,12 @@ func ProvideServer(p ServerParams) *http.Server {
 			// nothing by the exit.
 			if !chat.FlushUsageWrites(3 * time.Second) {
 				log.Printf("Usage write queue did not fully drain before exit")
+			}
+			// The audit trail drains after the server has stopped, so the
+			// requests that were just served are the last thing written into
+			// the hash chain. Nil when OnStart never ran (a test server).
+			if stopAudit != nil {
+				stopAudit()
 			}
 			return nil
 		},
@@ -239,4 +260,63 @@ func startUptimeHeartbeat(ctx context.Context, repo *db.Repo) {
 	)
 	go loop.Run(ctx)
 	log.Println("[uptime] heartbeat loop started")
+}
+
+// startQoderCheckin claims Qoder's daily credits on a 30-minute loop. The
+// setting is read on every tick, so toggling qoderCheckin in the dashboard
+// takes effect without a restart. Credentials come from the stored Qoder
+// connections and never leave this process except to that site's openapi host.
+func startQoderCheckin(ctx context.Context, repo *db.Repo, dataDir string) {
+	if repo == nil {
+		return
+	}
+	ledger := filepath.Join(dataDir, "qoder-checkin.json")
+	checker, err := qodercheckin.NewChecker(ledger, nil)
+	if err != nil {
+		log.Printf("[qoder-checkin] init failed: %v", err)
+		return
+	}
+	loop := qodercheckin.NewLoop(checker, qodercheckin.ConfigFromRepo(repo), qodercheckin.RepoAccounts(repo))
+	go loop.Run(ctx)
+}
+
+// startHeadroomOnBoot launches the local Headroom proxy sidecar if enabled in settings.
+// The proxy is spawned detached (proc.Detached, tracked via PID file) so it persists
+// across server restarts independently and is deliberately not cancelled by server shutdown.
+func startHeadroomOnBoot(repo *db.Repo, dataDir string) {
+	if repo == nil {
+		return
+	}
+	settings, err := repo.GetSettings()
+	if err != nil || settings == nil {
+		return
+	}
+	if !settings.HeadroomAutostart {
+		return
+	}
+	hurl := settings.HeadroomUrl
+	if hurl == "" {
+		hurl = "http://localhost:8787"
+	}
+	if !headroom.IsLoopbackHeadroomUrl(hurl) {
+		return
+	}
+	port := headroom.ParsePortFromURL(hurl)
+	if port == 0 {
+		port = headroom.DefaultPort
+	}
+	codeAware := settings.HeadroomCodeAware
+	kompress := settings.HeadroomKompress
+	go func() {
+		res, err := headroom.StartHeadroomProxy(dataDir, port, codeAware, kompress)
+		if err != nil {
+			log.Printf("[headroom] autostart failed: %v", err)
+			return
+		}
+		if res.AlreadyRunning {
+			log.Printf("[headroom] autostart: proxy already running on port %d (pid %d)", port, res.PID)
+		} else {
+			log.Printf("[headroom] autostart: started proxy on port %d (pid %d)", port, res.PID)
+		}
+	}()
 }

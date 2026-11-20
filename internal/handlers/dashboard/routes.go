@@ -156,6 +156,7 @@ func RegisterRoutes(r chi.Router, h *DashboardHandler) {
 		r.Post("/keys/{id}/rotate", h.HandleRotateApiKey)
 		r.Get("/keys/{id}/models", h.HandleGetApiKeyModels)
 		r.Put("/keys/{id}/models", h.HandleSetApiKeyModels)
+		r.Get("/keys/{id}/budget", h.HandleGetApiKeyBudget)
 		r.Put("/keys/{id}", h.HandleUpdateApiKey)
 
 		// F-3 Plans: reusable policy templates the keys inherit from.
@@ -240,6 +241,8 @@ func RegisterRoutes(r chi.Router, h *DashboardHandler) {
 		r.Get("/tunnel/tailscale-check", h.HandleTailscaleCheck)
 		r.Post("/tunnel/tailscale-enable", h.HandleTailscaleEnable)
 		r.Post("/tunnel/tailscale-disable", h.HandleTailscaleDisable)
+		// Qoder daily-credit check-in state (read-only).
+		r.Get("/qoder/checkins", h.HandleGetQoderCheckins)
 		// Usage & Quotas
 		r.Get("/usage/providers", h.HandleGetUsageProviders)
 		// Usage per client API key. Registered before the {connectionId}
@@ -257,6 +260,10 @@ func RegisterRoutes(r chi.Router, h *DashboardHandler) {
 		r.Get("/usage/{connectionId}/glm-reset-cards", h.HandleGetGLMResetCards)
 		r.Post("/usage/{connectionId}/glm-reset-cards", h.HandleRedeemGLMResetCard)
 
+		// Claude reset credits (cedar_ember grants).
+		r.Get("/usage/{connectionId}/claude-reset-credits", h.HandleListClaudeResetCredits)
+		r.Post("/usage/{connectionId}/claude-reset-credits/consume", h.HandleConsumeClaudeResetCredit)
+
 		// Cache Analytics & Management
 		r.Get("/resilience", h.HandleGetResilience)
 		r.Post("/resilience/reset", h.HandleResetResilience)
@@ -264,6 +271,7 @@ func RegisterRoutes(r chi.Router, h *DashboardHandler) {
 		r.Delete("/cache", h.HandleDeleteCache)
 		r.Get("/cache/entries", h.HandleGetCacheEntries)
 		r.Delete("/cache/entries", h.HandleDeleteCacheEntry)
+		r.Post("/cache/semantic/invalidate", h.HandleInvalidateSemanticCache)
 
 		// Compression Analytics
 		r.Get("/analytics/compression", h.HandleGetCompressionAnalytics)

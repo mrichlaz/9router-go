@@ -27,6 +27,12 @@ type UpstreamError struct {
 	// where the response is still in hand, so this is the only chance to keep
 	// them.
 	Header http.Header
+	// Local marks a refusal this gateway produced itself, before the upstream
+	// was dialed (admission control: a full per-connection queue). Downstream
+	// failover must not cool an account over it — the credential was never
+	// exercised — and it must never be inferred from the body: an upstream that
+	// echoes a matching payload would otherwise dodge its own cooldown.
+	Local bool
 	// ReadErr records a failure to read the error body in full (a truncated or
 	// mis-declared response). The status and whatever bytes arrived are still
 	// valid and callers branch on the status, so a read failure must not erase
@@ -69,7 +75,10 @@ func (e *UpstreamError) Error() string {
 var ErrStrictProxyRequired = errors.New("proxy required but failed (strictProxy=true)")
 
 var directProxyClient = &http.Client{
-	Transport: NewSafeTransport(),
+	// Truly direct: this client exists to replay a failed proxied attempt from
+	// the host's own address, so it must never route through the ambient proxy
+	// NewSafeTransport would install.
+	Transport: NewDirectSafeTransport(),
 }
 
 // insecureClientCache memoises one InsecureSkipVerify client per proxy URL,
@@ -169,6 +178,12 @@ func newJSONRequest(ctx context.Context, method, url string, headers map[string]
 	for k, v := range headers {
 		req.Header.Set(k, v)
 	}
+	// A streaming lane asks for an event stream. Pin identity so an edge or
+	// provider cannot answer with a buffered gzip stream that arrives as one
+	// burst instead of token by token. An explicit encoding always wins.
+	if req.Header.Get("Accept-Encoding") == "" && strings.Contains(strings.ToLower(req.Header.Get("Accept")), "text/event-stream") {
+		req.Header.Set("Accept-Encoding", "identity")
+	}
 	return req, nil
 }
 
@@ -199,23 +214,50 @@ func replayInsecureTLS(ctx context.Context, proxyURL, method, url string, header
 	return send(InsecureClientFor(proxyURL), retryReq)
 }
 
-// proxyURLFor reports the proxy a client dials, or "" when it dials directly.
-func proxyURLFor(client *http.Client) string {
-	if client == nil {
+// unwrapHTTPTransport strips router transport wrappers (ForbidDirectReplay and
+// FallbackTransport) to recover the underlying *http.Transport. Without this,
+// a strict-proxy client's forbidDirectReplayTransport hid its Proxy func from
+// stealth TLS clients and insecure-TLS retries, causing strict pools to dial
+// direct instead of through the assigned proxy.
+func unwrapHTTPTransport(rt http.RoundTripper) *http.Transport {
+	for rt != nil {
+		switch t := rt.(type) {
+		case *http.Transport:
+			return t
+		case forbidDirectReplayTransport:
+			rt = t.base
+		case *FallbackTransport:
+			rt = t.Base
+		default:
+			return nil
+		}
+	}
+	return nil
+}
+
+// ProxyURLForTarget reports the proxy URL a client dials to reach target, or ""
+// when it dials directly. Unwraps router transport wrappers so strict-proxy and
+// fallback-wrapped clients preserve their assigned proxy across stealth stacks.
+func ProxyURLForTarget(client *http.Client, target *url.URL) string {
+	if client == nil || target == nil {
 		return ""
 	}
-	tr, ok := client.Transport.(*http.Transport)
-	if !ok || tr.Proxy == nil {
+	tr := unwrapHTTPTransport(client.Transport)
+	if tr == nil || tr.Proxy == nil {
 		return ""
 	}
-	// A fixed Proxy func is an *url.URL under the hood, so asking it about a
-	// throwaway URL reveals the destination without touching the network.
-	req := &http.Request{URL: &url.URL{Scheme: "https", Host: "proxy-target.invalid"}}
-	u, err := tr.Proxy(req)
+	u, err := tr.Proxy(&http.Request{URL: target})
 	if err != nil || u == nil {
 		return ""
 	}
 	return u.String()
+}
+
+// proxyURLFor reports the proxy a client dials, or "" when it dials directly.
+func proxyURLFor(client *http.Client) string {
+	// A fixed Proxy func is an *url.URL under the hood, so asking it about a
+	// throwaway URL reveals the destination without touching the network.
+	return ProxyURLForTarget(client, &url.URL{Scheme: "https", Host: "proxy-target.invalid"})
 }
 
 // isCertificateFailure reports whether err is a TLS chain verification
@@ -301,6 +343,25 @@ func DoRequest(ctx context.Context, client *http.Client, method, url string, hea
 	})
 }
 
+// SendOnce sends one JSON request through client and returns whatever answer
+// arrives, whatever its status. Unlike DoRequest it never replays: no
+// transient-status retry, no direct replay after an apparent proxy failure (a
+// text/plain 403 from the endpoint itself looks like one), and no insecure-TLS
+// retry. It is for requests the router must not repeat on its own initiative,
+// such as a custom JSON business endpoint whose operation may already have
+// run. The caller owns resp.Body and decides which statuses are errors.
+func SendOnce(ctx context.Context, client *http.Client, method, url string, headers map[string]string, body []byte) (*http.Response, error) {
+	req, err := newJSONRequest(ctx, method, url, headers, body)
+	if err != nil {
+		return nil, fmt.Errorf("create request: %w", err)
+	}
+	resp, err := send(client, req)
+	if err != nil {
+		return nil, fmt.Errorf("upstream request: %w", err)
+	}
+	return resp, nil
+}
+
 // doRequestOnce performs a single attempt.
 func doRequestOnce(ctx context.Context, client *http.Client, method, url string, headers map[string]string, body []byte) (*http.Response, error) {
 	req, err := newJSONRequest(ctx, method, url, headers, body)
@@ -341,6 +402,7 @@ func doRequestOnce(ctx context.Context, client *http.Client, method, url string,
 	if err != nil {
 		return nil, fmt.Errorf("upstream request: %w", err)
 	}
+	UnwrapIdentityGzip(req, resp)
 	if resp.StatusCode != http.StatusOK {
 		errBody, readErr := io.ReadAll(io.LimitReader(resp.Body, 1*1024*1024))
 		resp.Body.Close()

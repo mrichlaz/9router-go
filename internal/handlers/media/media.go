@@ -8,6 +8,7 @@ import (
 	"9router/proxy/internal/handlerutil"
 	"9router/proxy/internal/log"
 	"9router/proxy/internal/middleware"
+	"9router/proxy/internal/models"
 	"9router/proxy/internal/providers"
 	"9router/proxy/internal/proxy"
 	"9router/proxy/internal/usagetracker"
@@ -38,19 +39,19 @@ type MediaHandler struct {
 
 // NewMediaHandler creates a MediaHandler instance.
 func NewMediaHandler(repo *db.Repo, ts *shared.TokenSaverConfig, chatH *chat.ChatHandler) *MediaHandler {
-	var transport http.RoundTripper
-	if origTransport, ok := http.DefaultTransport.(*http.Transport); ok {
-		t := origTransport.Clone()
-		t.ResponseHeaderTimeout = 2 * time.Minute
-		transport = proxy.NewFallbackTransport(t)
-	} else if fb, ok := http.DefaultTransport.(*proxy.FallbackTransport); ok {
-		transport = fb
-	} else {
-		transport = proxy.NewFallbackTransport(http.DefaultTransport)
-	}
+	// Base is the guarded transport, not a clone of http.DefaultTransport: that
+	// clone has no socket-level check at all, so the hostname pre-flight and the
+	// redirect policy were the entire SSRF surface, and a name that resolves
+	// public at check time and private at dial time walked straight through.
+	// The guarded dialer judges the address it is about to connect to and still
+	// honours ALLOW_PRIVATE_NETWORKING and the per-connection opt-in, so a LAN
+	// provider keeps working.
+	base := proxy.NewSafeTransport()
+	base.ResponseHeaderTimeout = 2 * time.Minute
+	transport := proxy.NewFallbackTransport(base)
 	return &MediaHandler{
 		Repo:       repo,
-		Client:     &http.Client{Transport: transport, Timeout: 0},
+		Client:     &http.Client{Transport: transport, Timeout: 0, CheckRedirect: checkRedirectPublic},
 		TokenSaver: ts,
 		ChatH:      chatH,
 	}
@@ -72,8 +73,57 @@ func mediaConnectionError(err error, provider string) string {
 	return fmt.Sprintf("no active connections for provider: %s", provider)
 }
 
+// kindFromEndpoint infers the media serviceKind from the API endpoint.
+func kindFromEndpoint(endpoint string) string {
+	switch {
+	case strings.HasPrefix(endpoint, "/v1/images/") || strings.HasPrefix(endpoint, "/images/"):
+		return "image"
+	case strings.HasPrefix(endpoint, "/v1/videos/") || strings.HasPrefix(endpoint, "/videos/"):
+		return "video"
+	case endpoint == "/v1/audio/speech" || endpoint == "/audio/speech":
+		return "tts"
+	case strings.HasPrefix(endpoint, "/v1/audio/") || strings.HasPrefix(endpoint, "/audio/"):
+		return "stt"
+	case endpoint == "/v1/embeddings" || endpoint == "/embeddings":
+		return "embedding"
+	case endpoint == "/v1/search" || endpoint == "/search":
+		return "webSearch"
+	case endpoint == "/v1/web/fetch" || endpoint == "/v1/scrape" || endpoint == "/scrape":
+		return "webFetch"
+	default:
+		return "media"
+	}
+}
+
+// IsConnectionMediaEligible checks if a connection is active and eligible for media routing.
+func IsConnectionMediaEligible(conn *models.ProviderConnection, serviceKind ...string) bool {
+	if conn == nil || conn.IsActive != 1 {
+		return false
+	}
+	return conn.IsMediaActive(serviceKind...)
+}
+
+// SelectMediaConnections returns all active connections for provider eligible for media routing.
+func (h *MediaHandler) SelectMediaConnections(provider string, serviceKind ...string) ([]*models.ProviderConnection, error) {
+	if h.Repo == nil {
+		return nil, nil
+	}
+	conns, err := h.Repo.GetProviderConnections(provider, true)
+	if err != nil {
+		return nil, err
+	}
+	var eligible []*models.ProviderConnection
+	for _, c := range conns {
+		if IsConnectionMediaEligible(c, serviceKind...) {
+			eligible = append(eligible, c)
+		}
+	}
+	return eligible, nil
+}
+
 // HandleEmbeddings forwards /v1/embeddings requests to upstream providers.
 func (h *MediaHandler) HandleEmbeddings(w http.ResponseWriter, r *http.Request) {
+	r = r.WithContext(handlerutil.WithServiceKind(r.Context(), "embedding"))
 	body, err := io.ReadAll(r.Body)
 	if err != nil {
 		handlerutil.WriteJSONError(w, http.StatusBadRequest, "failed to read request body")
@@ -128,6 +178,9 @@ func (h *MediaHandler) HandleEmbeddings(w http.ResponseWriter, r *http.Request) 
 		finalBody = forwardGeminiEmbeddingDimensions(finalBody)
 	}
 
+	if isGitHubCopilotProvider(modelInfo.Provider) {
+		finalBody = wrapCopilotEmbeddingInput(finalBody)
+	}
 	req, err := http.NewRequestWithContext(r.Context(), "POST", embeddingsURL, strings.NewReader(string(finalBody)))
 	if err != nil {
 		handlerutil.WriteJSONError(w, http.StatusInternalServerError, fmt.Sprintf("create request: %v", err))
@@ -202,6 +255,7 @@ func (h *MediaHandler) HandleEmbeddings(w http.ResponseWriter, r *http.Request) 
 // same way buildEmbeddingsURL does, because a rerank lane lives on the same
 // OpenAI-compatible host as the embeddings one.
 func (h *MediaHandler) HandleRerank(w http.ResponseWriter, r *http.Request) {
+	r = r.WithContext(handlerutil.WithServiceKind(r.Context(), "embedding"))
 	body, err := io.ReadAll(r.Body)
 	if err != nil {
 		handlerutil.WriteJSONError(w, http.StatusBadRequest, "failed to read request body")
@@ -301,6 +355,7 @@ func buildRerankURL(baseURL string) string {
 
 // HandleImages handles /v1/images/generations.
 func (h *MediaHandler) HandleImages(w http.ResponseWriter, r *http.Request) {
+	r = r.WithContext(handlerutil.WithServiceKind(r.Context(), "image"))
 	body, err := io.ReadAll(r.Body)
 	if err != nil {
 		handlerutil.WriteJSONError(w, http.StatusBadRequest, "failed to read body")
@@ -312,6 +367,7 @@ func (h *MediaHandler) HandleImages(w http.ResponseWriter, r *http.Request) {
 
 // HandleAudioSpeech handles /v1/audio/speech.
 func (h *MediaHandler) HandleAudioSpeech(w http.ResponseWriter, r *http.Request) {
+	r = r.WithContext(handlerutil.WithServiceKind(r.Context(), "tts"))
 	body, err := io.ReadAll(r.Body)
 	if err != nil {
 		handlerutil.WriteJSONError(w, http.StatusBadRequest, "failed to read body")
@@ -335,6 +391,7 @@ func (h *MediaHandler) HandleAudioSpeech(w http.ResponseWriter, r *http.Request)
 // Body: {"model":"<provider>/<model>","state":"...","questions":{...}}.
 // Target URL from ProviderConfig.SystemoneURL, else swap /chat/completions.
 func (h *MediaHandler) HandleSystemone(w http.ResponseWriter, r *http.Request) {
+	r = r.WithContext(handlerutil.WithServiceKind(r.Context(), "systemone"))
 	body, err := io.ReadAll(r.Body)
 	if err != nil {
 		handlerutil.WriteJSONError(w, http.StatusBadRequest, "failed to read body")
@@ -674,6 +731,7 @@ func (h *MediaHandler) forwardMiMoSpeech(w http.ResponseWriter, r *http.Request,
 
 // HandleAudioTranscriptions handles /v1/audio/transcriptions.
 func (h *MediaHandler) HandleAudioTranscriptions(w http.ResponseWriter, r *http.Request) {
+	r = r.WithContext(handlerutil.WithServiceKind(r.Context(), "stt"))
 	body, err := io.ReadAll(r.Body)
 	if err != nil {
 		middleware.WriteBodyReadError(w, r, err)
@@ -685,6 +743,7 @@ func (h *MediaHandler) HandleAudioTranscriptions(w http.ResponseWriter, r *http.
 
 // HandleVideoGenerations handles /v1/videos/generations.
 func (h *MediaHandler) HandleVideoGenerations(w http.ResponseWriter, r *http.Request) {
+	r = r.WithContext(handlerutil.WithServiceKind(r.Context(), "video"))
 	body, err := io.ReadAll(r.Body)
 	if err != nil {
 		middleware.WriteBodyReadError(w, r, err)
@@ -696,6 +755,7 @@ func (h *MediaHandler) HandleVideoGenerations(w http.ResponseWriter, r *http.Req
 
 // HandleVideoEdits handles /v1/videos/edits.
 func (h *MediaHandler) HandleVideoEdits(w http.ResponseWriter, r *http.Request) {
+	r = r.WithContext(handlerutil.WithServiceKind(r.Context(), "video"))
 	body, err := io.ReadAll(r.Body)
 	if err != nil {
 		middleware.WriteBodyReadError(w, r, err)
@@ -707,6 +767,7 @@ func (h *MediaHandler) HandleVideoEdits(w http.ResponseWriter, r *http.Request) 
 
 // HandleVideoExtensions handles /v1/videos/extensions.
 func (h *MediaHandler) HandleVideoExtensions(w http.ResponseWriter, r *http.Request) {
+	r = r.WithContext(handlerutil.WithServiceKind(r.Context(), "video"))
 	body, err := io.ReadAll(r.Body)
 	if err != nil {
 		middleware.WriteBodyReadError(w, r, err)
@@ -765,6 +826,7 @@ func (h *MediaHandler) defaultWebFetchModel() string {
 
 // HandleSearch handles /v1/search.
 func (h *MediaHandler) HandleSearch(w http.ResponseWriter, r *http.Request) {
+	r = r.WithContext(handlerutil.WithServiceKind(r.Context(), "webSearch"))
 	body, err := io.ReadAll(r.Body)
 	if err != nil {
 		handlerutil.WriteJSONError(w, http.StatusBadRequest, "failed to read body")
@@ -776,6 +838,7 @@ func (h *MediaHandler) HandleSearch(w http.ResponseWriter, r *http.Request) {
 
 // HandleScrape handles /v1/scrape.
 func (h *MediaHandler) HandleScrape(w http.ResponseWriter, r *http.Request) {
+	r = r.WithContext(handlerutil.WithServiceKind(r.Context(), "webFetch"))
 	body, err := io.ReadAll(r.Body)
 	if err != nil {
 		handlerutil.WriteJSONError(w, http.StatusBadRequest, "failed to read body")
@@ -787,6 +850,7 @@ func (h *MediaHandler) HandleScrape(w http.ResponseWriter, r *http.Request) {
 
 // HandleWebFetch handles /v1/web/fetch.
 func (h *MediaHandler) HandleWebFetch(w http.ResponseWriter, r *http.Request) {
+	r = r.WithContext(handlerutil.WithServiceKind(r.Context(), "webFetch"))
 	body, err := io.ReadAll(io.LimitReader(r.Body, 1024*1024))
 	if err != nil {
 		handlerutil.WriteJSONError(w, http.StatusBadRequest, "failed to read body")
@@ -838,11 +902,13 @@ func (h *MediaHandler) HandleWebFetch(w http.ResponseWriter, r *http.Request) {
 // own switch and is answered first, so both branches agree: a literal IP and a
 // name that resolves to the same address get the same verdict.
 //
-// This check is a refusal the caller can see, not the boundary itself: the
-// dialer's socket-level guard is what actually stops the connection, and it
-// also covers the rebind between this lookup and the dial. Checking here means
-// the common case answers 403 with a reason instead of surfacing as a transport
-// error from a provider several layers down.
+// This check is a refusal the caller can see, not the boundary itself: while
+// ALLOW_PRIVATE_NETWORKING=false the dialer's socket-level guard is what
+// actually stops the connection, and it also covers the rebind between this
+// lookup and the dial. With the default (on) that guard is skipped, so this
+// pre-flight is the only check. Checking here means the common case answers
+// 403 with a reason instead of surfacing as a transport error from a provider
+// several layers down.
 func targetPrivate(ctx context.Context, host string) bool {
 	if host == "" {
 		return true
@@ -867,7 +933,94 @@ func targetPrivate(ctx context.Context, host string) bool {
 	return false
 }
 
+// maxRedirectHops restates net/http's default ceiling: CheckRedirect replaces
+// the stdlib policy, so a chain that would have been cut at ten hops would
+// otherwise loop until the request context died.
+const maxRedirectHops = 10
+
+// checkRedirectPublic is the CheckRedirect policy for every media client. A
+// public entry point must not be able to walk the gateway into a private
+// address with a 302: resolveSearchURL refuses a private search base URL before
+// the first request, but the host it dialled can answer with a redirect to
+// 127.0.0.1, 169.254.169.254 or an RFC1918 address, and with
+// ALLOW_PRIVATE_NETWORKING on (the default) the dialer's socket-level guard is
+// skipped, so this hop is the only refusal. Every hop is checked, not just the
+// first: a chain of public hosts ending in loopback is the same fetch.
+func checkRedirectPublic(req *http.Request, via []*http.Request) error {
+	if len(via) >= maxRedirectHops {
+		return fmt.Errorf("stopped after %d redirects", maxRedirectHops)
+	}
+	if err := handlerutil.AssertPublicURL(req.URL.String()); err != nil {
+		return fmt.Errorf("redirect refused: %s: %w", req.URL.Redacted(), err)
+	}
+	return nil
+}
+
+// guardMediaRedirects returns a copy of client that refuses a redirect hop
+// landing on an internal address. A copy, because the client the chat handler
+// hands out is shared by every lane, and one lane may not change the policy
+// the others dial with.
+func guardMediaRedirects(client *http.Client) *http.Client {
+	clone := *client
+	clone.CheckRedirect = checkRedirectPublic
+	return &clone
+}
+
+// resolveSearchURL picks the search endpoint a provider dials. The provider's
+// own configured base URL (registry default) is trusted as admin-controlled;
+// anything else — a per-connection override stored by the dashboard, or a
+// client-supplied baseUrl — is client-controlled and must be public http(s)
+// only, otherwise a custom SearXNG (or any web search) base URL is an SSRF
+// primitive: an attacker points it at 127.0.0.1:11434, 169.254.169.254 or a
+// LAN host and the gateway fetches it on their behalf.
+//
+// Matches upstream resolveBaseUrl / assertPublicUrl: invalid URL, non-http(s)
+// scheme, internal/private/loopback/link-local/metadata addresses are all
+// refused. The guard runs here so a rejected override answers with a clear
+// error instead of reaching the dialer (which under ALLOW_PRIVATE_NETWORKING=1
+// — the default — lets every address class through).
+func resolveSearchURL(cfg *providers.ProviderConfig, psd map[string]any, targetURL string) (string, error) {
+	override := psdStr(psd, "baseUrl")
+	if override != "" {
+		u, err := url.Parse(override)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+			return "", fmt.Errorf("invalid search base URL: %q", override)
+		}
+		if u.Hostname() == "" {
+			return "", fmt.Errorf("invalid search base URL: empty host")
+		}
+		if handlerutil.AssertPublicURL(override) != nil {
+			return "", fmt.Errorf("search base URL is not allowed: %q", override)
+		}
+		return strings.TrimRight(override, "/"), nil
+	}
+	if cfg.SearchURL != "" {
+		return cfg.SearchURL, nil
+	}
+	// No override and no configured search lane: keep the derived
+	// targetURL (baseURL + endpoint) so generic search providers still
+	// reach baseURL + /v1/search instead of an empty string.
+	return targetURL, nil
+}
+
+// psdStr reads a string field from provider-specific data, mirroring the
+// dashboard's copy so the media handler does not import the dashboard package.
+func psdStr(psd map[string]any, keys ...string) string {
+	if psd == nil {
+		return ""
+	}
+	for _, k := range keys {
+		if v, ok := psd[k].(string); ok && strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
+}
+
 func (h *MediaHandler) forwardMediaRequest(w http.ResponseWriter, r *http.Request, body []byte, defaultModel, endpoint string) {
+	if handlerutil.GetServiceKind(r.Context()) == "" {
+		r = r.WithContext(handlerutil.WithServiceKind(r.Context(), kindFromEndpoint(endpoint)))
+	}
 	model := defaultModel
 	var reqBody struct {
 		Model string `json:"model"`
@@ -981,6 +1134,18 @@ func (h *MediaHandler) forwardMediaRequest(w http.ResponseWriter, r *http.Reques
 					continue
 				}
 			}
+			// Cloudflare AI image models answer /ai/run/<model>, which the
+			// generic forwarder cannot reach — dedicated lane for all of them.
+			if (endpoint == "/v1/images/generations" || endpoint == "/images/generations" ||
+				endpoint == "/v1/images/edits" || endpoint == "/images/edits") && isCloudflareImageModel(subInfo) {
+				if err := h.handleCloudflareImage(w, r, body, subInfo); err == nil {
+					return
+				} else {
+					lastErr = err.Error()
+					continue
+				}
+			}
+
 			if (endpoint == "/v1/audio/transcriptions" || endpoint == "/audio/transcriptions") && (subInfo.Provider == "antigravity" || subInfo.Provider == "ag") {
 				if err := h.handleAntigravitySTT(w, r, body, subInfo); err == nil {
 					return
@@ -1029,12 +1194,12 @@ func (h *MediaHandler) forwardMediaRequest(w http.ResponseWriter, r *http.Reques
 			}
 
 			finalBody := handlerutil.UpdateModelInBody(body, subInfo.Model)
-			// Cloudflare AI's flux-1-schnell schema rejects width/height (upstream #5373).
-			if (endpoint == "/v1/images/generations" || endpoint == "/images/generations") &&
-				(providers.ResolveAlias(subInfo.Provider) == "cloudflare-ai" || providers.ResolveAlias(subInfo.Provider) == "cf") &&
-				isFluxSchnellModel(subInfo.Model) {
-				finalBody = stripDimensionsForFluxSchnell(finalBody)
+			if isVideoCreateEndpoint(endpoint) && isXAIVideoProvider(subInfo.Provider) {
+				finalBody = formatXAIVideoPayload(finalBody)
 			}
+			// Cloudflare AI's flux-1-schnell schema rejects width/height — handled
+			// by the cloudflare image lane, not here.
+
 			// The endpoint the caller used is a route on this gateway, not a
 			// path on the vendor's host: appending it to BaseURL built URLs the
 			// vendor never serves (tavily got api.tavily.com/search/v1/search,
@@ -1044,12 +1209,14 @@ func (h *MediaHandler) forwardMediaRequest(w http.ResponseWriter, r *http.Reques
 			method := r.Method
 			switch endpoint {
 			case "/v1/search":
-				if providerCfg.SearchURL != "" {
-					targetURL = providerCfg.SearchURL
-					method = strings.ToUpper(providerCfg.SearchMethod)
-					if method == "" {
-						method = http.MethodPost
-					}
+				targetURL, err = resolveSearchURL(providerCfg, connData.ProviderSpecificData, targetURL)
+				if err != nil {
+					lastErr = err.Error()
+					continue
+				}
+				method = strings.ToUpper(providerCfg.SearchMethod)
+				if method == "" {
+					method = http.MethodPost
 				}
 			case "/v1/web/fetch":
 				if providerCfg.FetchURL != "" {
@@ -1086,6 +1253,10 @@ func (h *MediaHandler) forwardMediaRequest(w http.ResponseWriter, r *http.Reques
 				lastErr = clientErr.Error()
 				continue
 			}
+			// The client is the chat handler's shared one; guard its redirects
+			// so a combo search that answers 302 to a private address is
+			// refused rather than followed.
+			client = guardMediaRedirects(client)
 			resp, err := client.Do(req)
 			if err != nil {
 				log.Warn("media", "upstream combo request failed", "endpoint", endpoint, "provider", subInfo.Provider, "model", subInfo.Model, "conn", conn.ID[:min(8, len(conn.ID))], "error", err)
@@ -1119,7 +1290,7 @@ func (h *MediaHandler) forwardMediaRequest(w http.ResponseWriter, r *http.Reques
 				lastStatus = resp.StatusCode
 				continue
 			}
-			defer resp.Body.Close()
+			defer func() { _ = resp.Body.Close() }()
 			copyUpstreamHeaders(w.Header(), resp.Header)
 			w.WriteHeader(resp.StatusCode)
 			io.Copy(w, resp.Body)
@@ -1168,6 +1339,15 @@ func (h *MediaHandler) forwardMediaRequest(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
+	// Cloudflare AI image models answer /ai/run/<model>, which the generic
+	// forwarder cannot reach — dedicated lane for all of them.
+	if (endpoint == "/v1/images/generations" || endpoint == "/images/generations" ||
+		endpoint == "/v1/images/edits" || endpoint == "/images/edits") && isCloudflareImageModel(modelInfo) {
+		if err := h.handleCloudflareImage(w, r, body, modelInfo); err != nil {
+			handlerutil.WriteJSONError(w, http.StatusBadGateway, err.Error())
+		}
+		return
+	}
 	// UC web: the persona image API needs a minted Clerk session, not a bearer
 	// key, so the generic forward cannot reach it.
 	if (endpoint == "/v1/images/generations" || endpoint == "/images/generations" ||
@@ -1314,12 +1494,6 @@ func (h *MediaHandler) forwardMediaRequest(w http.ResponseWriter, r *http.Reques
 	finalBody := body
 	if !isMultipartRequest(r) {
 		finalBody = handlerutil.UpdateModelInBody(body, modelInfo.Model)
-		// Cloudflare AI's flux-1-schnell schema rejects width/height (upstream #5373).
-		if (endpoint == "/v1/images/generations" || endpoint == "/images/generations") &&
-			(providers.ResolveAlias(modelInfo.Provider) == "cloudflare-ai" || providers.ResolveAlias(modelInfo.Provider) == "cf") &&
-			isFluxSchnellModel(modelInfo.Model) {
-			finalBody = stripDimensionsForFluxSchnell(finalBody)
-		}
 	} else if model != "" && model != modelInfo.Model {
 		// Upstream parity (videoGeneration byte-exact multipart): never
 		// rewrite inside the binary payload — a byte.Replace could corrupt
@@ -1330,11 +1504,17 @@ func (h *MediaHandler) forwardMediaRequest(w http.ResponseWriter, r *http.Reques
 			log.Warn("media", "multipart model rewrite skipped", "endpoint", endpoint, "error", err)
 		}
 	}
+	if isVideoCreateEndpoint(endpoint) && isXAIVideoProvider(modelInfo.Provider) && !isMultipartRequest(r) {
+		finalBody = formatXAIVideoPayload(finalBody)
+	}
 	client, clientErr := h.ChatH.GetClientForConnection(connData)
 	if clientErr != nil {
 		handlerutil.WriteJSONError(w, http.StatusBadGateway, clientErr.Error())
 		return
 	}
+	// The client is the chat handler's shared one; the guard rides on a copy
+	// so a redirect on this fetch cannot walk into a private address.
+	client = guardMediaRedirects(client)
 
 	connID := ""
 	if conn != nil {
@@ -1400,14 +1580,33 @@ func (h *MediaHandler) forwardMediaRequest(w http.ResponseWriter, r *http.Reques
 		}
 	}
 	method := r.Method
-	if endpoint == "/v1/search" && providerCfg.SearchURL != "" && !hasCustomBaseURL {
-		targetURL = providerCfg.SearchURL
+	if endpoint == "/v1/search" {
+		searchURL, err := resolveSearchURL(providerCfg, connData.ProviderSpecificData, targetURL)
+		if err != nil {
+			handlerutil.WriteJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		targetURL = searchURL
 		if providerCfg.SearchMethod != "" {
 			method = strings.ToUpper(providerCfg.SearchMethod)
 		} else {
 			method = http.MethodPost
 		}
 	}
+
+	if endpoint == "/v1/search" && modelInfo.Provider == "keenable" {
+		// Keenable rejects unknown params (model, mode). Forward only query.
+		var sReq struct {
+			Query string `json:"query"`
+			Mode  string `json:"mode"`
+		}
+		if err := json.Unmarshal(body, &sReq); err == nil && sReq.Query != "" {
+			if b, err := json.Marshal(map[string]string{"query": sReq.Query}); err == nil {
+				finalBody = b
+			}
+		}
+	}
+	var fetchFmt string
 	if endpoint == "/v1/web/fetch" && providerCfg.FetchURL != "" {
 		targetURL = providerCfg.FetchURL
 		if providerCfg.FetchMethod != "" {
@@ -1415,18 +1614,68 @@ func (h *MediaHandler) forwardMediaRequest(w http.ResponseWriter, r *http.Reques
 		} else {
 			method = "POST"
 		}
-		if modelInfo.Provider == "ollama" {
-			var tmp struct {
-				URL string `json:"url"`
-			}
-			if err := json.Unmarshal(body, &tmp); err == nil && tmp.URL != "" {
-				if b, err := json.Marshal(map[string]string{"url": tmp.URL}); err == nil {
+		var fReq struct {
+			URL    string `json:"url"`
+			Format string `json:"format"`
+		}
+		_ = json.Unmarshal(body, &fReq)
+		fetchFmt = strings.ToLower(strings.TrimSpace(fReq.Format))
+		if fetchFmt == "" {
+			fetchFmt = "markdown"
+		}
+
+		switch modelInfo.Provider {
+		case "ollama":
+			if fReq.URL != "" {
+				if b, err := json.Marshal(map[string]string{"url": fReq.URL}); err == nil {
 					finalBody = b
 				}
 			}
+		case "jina-reader", "jina":
+			if fetchFmt != "markdown" && fetchFmt != "text" && fetchFmt != "html" {
+				handlerutil.WriteJSON(w, http.StatusBadRequest, map[string]any{
+					"error": fmt.Sprintf("Unsupported format for %s. Supported: markdown, text, html", modelInfo.Provider),
+				})
+				return
+			}
+			if fReq.URL != "" {
+				if b, err := json.Marshal(map[string]string{"url": fReq.URL}); err == nil {
+					finalBody = b
+				}
+			}
+		case "tavily":
+			if fetchFmt != "markdown" && fetchFmt != "text" {
+				handlerutil.WriteJSON(w, http.StatusBadRequest, map[string]any{
+					"error": "Unsupported format for tavily. Supported: markdown, text",
+				})
+				return
+			}
+			tBody := map[string]any{
+				"urls":          []string{fReq.URL},
+				"extract_depth": "basic",
+				"format":        fetchFmt,
+			}
+			if b, err := json.Marshal(tBody); err == nil {
+				finalBody = b
+			}
+		case "keenable":
+			// Keenable fetch is GET /v1/fetch with url as a query parameter.
+			if method == http.MethodGet && fReq.URL != "" {
+				u, err := url.Parse(providerCfg.FetchURL)
+				if err == nil {
+					q := u.Query()
+					q.Set("url", fReq.URL)
+					if fReq.Format != "" {
+						q.Set("format", fReq.Format)
+					}
+					u.RawQuery = q.Encode()
+					targetURL = u.String()
+				}
+				finalBody = nil
+			}
 		}
 	}
-	log.Info("media", "forwarding to targetURL", "targetURL", targetURL, "method", method, "model", modelInfo.Model)
+
 	req, err := http.NewRequestWithContext(r.Context(), method, targetURL, bytes.NewReader(finalBody))
 	if err != nil {
 		log.Error("media", "create request failed", "endpoint", endpoint, "error", err)
@@ -1440,6 +1689,9 @@ func (h *MediaHandler) forwardMediaRequest(w http.ResponseWriter, r *http.Reques
 	req.Header.Del("Content-Length")
 	for k, v := range providerCfg.StaticHeaders {
 		req.Header.Set(k, v)
+	}
+	if fetchFmt != "" && (modelInfo.Provider == "jina-reader" || modelInfo.Provider == "jina") {
+		req.Header.Set("x-respond-with", fetchFmt)
 	}
 	handlerutil.SetAuthHeader(req, apiKey, providerCfg.AuthHeader, providerCfg.AuthScheme)
 	connIDStr := ""
@@ -1482,7 +1734,7 @@ func (h *MediaHandler) forwardMediaRequest(w http.ResponseWriter, r *http.Reques
 	io.Copy(w, resp.Body)
 
 	if resp.StatusCode == http.StatusOK && conn != nil {
-		h.Repo.UpdateConnectionLastUsed(conn.ID)
+		_ = h.Repo.UpdateConnectionLastUsed(conn.ID)
 		latencyMs := time.Since(start).Milliseconds()
 		logInfo := &shared.UsageLogInfo{
 			Provider:     modelInfo.Provider,
@@ -1622,27 +1874,77 @@ func forwardGeminiEmbeddingDimensions(body []byte) []byte {
 	return body
 }
 
-// isFluxSchnellModel reports whether model is Cloudflare's FLUX.1 Schnell, whose
-// closed image schema rejects width/height/size (upstream #5373). Match on the
-// full model id (@cf/black-forest-labs/flux-1-schnell) or the bare id
-// (flux-1-schnell), anchored at the end so flux-2-dev and flux-1-schnell-dev are
-// not mistaken for it.
-func isFluxSchnellModel(model string) bool {
-	return strings.HasSuffix(model, "flux-1-schnell")
+// isGitHubCopilotProvider reports whether the resolved provider is GitHub Copilot.
+func isGitHubCopilotProvider(provider string) bool {
+	return providers.ResolveAlias(provider) == "github"
 }
 
-// stripDimensionsForFluxSchnell removes width, height, and size from Cloudflare FLUX.1 Schnell
-// image generation requests because Cloudflare's schema for it is closed and rejects them (upstream #5373).
-func stripDimensionsForFluxSchnell(body []byte) []byte {
+// wrapCopilotEmbeddingInput wraps a bare "input" string into an array of
+// strings ([input]), which Copilot requires. It leaves an existing array
+// untouched and leaves bodies without "input" alone.
+func wrapCopilotEmbeddingInput(body []byte) []byte {
 	var payload map[string]any
-	if err := json.Unmarshal(body, &payload); err != nil {
+	if err := json.Unmarshal(body, &payload); err != nil || payload == nil {
 		return body
 	}
-	delete(payload, "width")
-	delete(payload, "height")
-	delete(payload, "size")
-	if updated, err := json.Marshal(payload); err == nil {
-		return updated
+	input, ok := payload["input"]
+	if !ok {
+		return body
 	}
-	return body
+	if _, isArray := input.([]any); isArray {
+		return body
+	}
+	payload["input"] = []any{input}
+	out, err := json.Marshal(payload)
+	if err != nil {
+		return body
+	}
+	return out
+}
+
+// isXAIVideoProvider reports whether the resolved provider is xAI or grok-cli.
+func isXAIVideoProvider(provider string) bool {
+	canon := providers.ResolveAlias(provider)
+	return canon == "xai" || canon == "grok-cli"
+}
+
+// formatXAIVideoPayload ensures the start frame is formatted as { "url": ... }
+// for xAI video generation and edits, and forwards reference_images when present.
+// xAI API fails with HTTP 422 if image is a bare string.
+func formatXAIVideoPayload(body []byte) []byte {
+	var payload map[string]any
+	if err := json.Unmarshal(body, &payload); err != nil || payload == nil {
+		return body
+	}
+
+	modified := false
+	if img, ok := payload["image"]; ok {
+		switch v := img.(type) {
+		case string:
+			payload["image"] = map[string]any{"url": v}
+			modified = true
+		case map[string]any:
+			// Already an object (e.g. {"url": ...} or {"file_id": ...}), keep untouched
+		default:
+			// If invalid type like number/boolean, delete it so xAI doesn't error on type
+			delete(payload, "image")
+			modified = true
+		}
+	}
+
+	if refImgs, ok := payload["reference_images"]; ok {
+		if _, isSlice := refImgs.([]any); !isSlice {
+			delete(payload, "reference_images")
+			modified = true
+		}
+	}
+
+	if !modified {
+		return body
+	}
+	out, err := json.Marshal(payload)
+	if err != nil {
+		return body
+	}
+	return out
 }

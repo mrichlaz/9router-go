@@ -1,6 +1,9 @@
 package translator
 
-import "strings"
+import (
+	"encoding/json"
+	"strings"
+)
 
 // Block types the Claude Messages API accepts in a message content array.
 const (
@@ -12,39 +15,35 @@ const (
 	claudeBlockContainerUpload = "container_upload"
 )
 
-// contentfulBlocks are the block types that count as a message having content.
-// A message holding none of them is empty and gets dropped: Anthropic rejects
-// empty content, and forwarding one is worse. Anything the caller can
-// legitimately send ALONE must be listed — container_upload is exactly that:
-// a user turn whose only block is a file reference is valid input, and leaving
-// it out forwards `messages: []` to the provider.
-var contentfulBlocks = map[string]struct{}{
-	"tool_use":                 {},
-	claudeBlockToolResult:      {},
-	"image":                    {},
-	"document":                 {},
-	claudeBlockContainerUpload: {},
-	"redacted_thinking":        {},
+// knownEmptyBlock reports a block that carries nothing Anthropic will accept.
+// The rule is a denylist: only shapes the gateway can prove empty are dropped.
+// Anything else — container_upload, an inline-tools block, a type this release
+// has never seen — is content, because silently deleting it hides the failure
+// from both the caller and the log (design D1/D2).
+//
+// Text is empty when blank: Anthropic 400s on empty text, and a whitespace-only
+// turn carries nothing either.
+// Thinking is empty unless it carries a valid Claude signature, so unsigned
+// thinking is dropped while valid blank thinking survives.
+// A tool_result answers an assistant tool_use, so it keeps its turn alive
+// whatever it carries: dropping it would leave the tool_use unanswered and the
+// API rejects that pairing. A tool_use is never empty either, whatever its
+// input holds.
+func knownEmptyBlock(block map[string]any) bool {
+	bType, _ := block["type"].(string)
+	switch bType {
+	case claudeBlockText:
+		text, _ := block["text"].(string)
+		return strings.TrimSpace(text) == ""
+	case claudeBlockThinking:
+		sig, _ := block["signature"].(string)
+		return !IsValidClaudeSignature(sig)
+	}
+	return false
 }
 
 // isContentfulBlock reports whether one content block keeps its message alive.
-// Text counts only when it is not blank: an Anthropic 400s on empty text, and
-// a whitespace-only turn carries nothing either.
-// Thinking blocks count only when carrying a valid Claude signature, ensuring
-// invalid/unsigned thinking blocks are dropped while valid blank thinking survives.
-func isContentfulBlock(block map[string]any) bool {
-	bType, _ := block["type"].(string)
-	if bType == claudeBlockText {
-		text, _ := block["text"].(string)
-		return strings.TrimSpace(text) != ""
-	}
-	if bType == claudeBlockThinking {
-		sig, _ := block["signature"].(string)
-		return IsValidClaudeSignature(sig)
-	}
-	_, ok := contentfulBlocks[bType]
-	return ok
-}
+func isContentfulBlock(block map[string]any) bool { return !knownEmptyBlock(block) }
 
 // isContentfulContent reports whether a message's `content` holds anything
 // worth forwarding. Both wire shapes count: a bare string and a single content
@@ -127,4 +126,83 @@ func markFinalToolResults(req map[string]any) bool {
 		return false
 	}
 	return markLastCacheableBlock(content)
+}
+
+// ToolResultIsError inspects a tool turn or tool_result block/message map and
+// reports whether it indicates an error condition.
+// Zed Editor and strict Anthropic consumers require `is_error: bool` to be
+// explicitly emitted on every tool_result block.
+// Returns true when:
+// - `is_error` / `isError` boolean is true
+// - `status` equals "error" (case-insensitive)
+// - content contains an error payload or JSON error structure
+func ToolResultIsError(m map[string]any) bool {
+	if m == nil {
+		return false
+	}
+	if b, ok := m["is_error"].(bool); ok && b {
+		return true
+	}
+	if b, ok := m["isError"].(bool); ok && b {
+		return true
+	}
+	if s, ok := m["status"].(string); ok && strings.EqualFold(strings.TrimSpace(s), "error") {
+		return true
+	}
+
+	// Check content/text fields for string error markers or JSON error payloads
+	for _, key := range []string{"content", "output", "text"} {
+		if raw, ok := m[key]; ok && raw != nil {
+			if checkToolContentIsError(raw) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func checkToolContentIsError(content any) bool {
+	switch v := content.(type) {
+	case string:
+		trimmed := strings.TrimSpace(v)
+		if trimmed == "" {
+			return false
+		}
+		// Check JSON error payload
+		if strings.HasPrefix(trimmed, "{") && strings.HasSuffix(trimmed, "}") {
+			var obj map[string]any
+			if err := json.Unmarshal([]byte(trimmed), &obj); err == nil {
+				if b, ok := obj["is_error"].(bool); ok && b {
+					return true
+				}
+				if b, ok := obj["isError"].(bool); ok && b {
+					return true
+				}
+				if s, ok := obj["status"].(string); ok && strings.EqualFold(strings.TrimSpace(s), "error") {
+					return true
+				}
+				if errVal, hasErr := obj["error"]; hasErr && errVal != nil && errVal != false && errVal != "" {
+					return true
+				}
+			}
+		}
+		// Error string markers
+		lower := strings.ToLower(trimmed)
+		if strings.HasPrefix(lower, "error:") ||
+			strings.HasPrefix(lower, "exception:") ||
+			strings.HasPrefix(lower, "traceback (most recent call last):") {
+			return true
+		}
+	case []any:
+		for _, item := range v {
+			if im, ok := item.(map[string]any); ok {
+				if ToolResultIsError(im) {
+					return true
+				}
+			}
+		}
+	case map[string]any:
+		return ToolResultIsError(v)
+	}
+	return false
 }

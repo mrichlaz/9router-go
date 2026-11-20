@@ -10,6 +10,7 @@ var ProviderAliasMap = map[string]string{
 	"th":             "tokenharbor",
 	"aai":            "assemblyai",
 	"ag":             "antigravity",
+	"agcpy":          "agy-acp",
 	"ali":            "alicode",
 	"ali-tp":         "alitp-intl",
 	"alii":           "alicode-intl",
@@ -33,6 +34,7 @@ var ProviderAliasMap = map[string]string{
 	"ch":             "chutes",
 	"cl":             "cline",
 	"cmc":            "commandcode",
+	"cmc-goat":       "commandcode-goat",
 	"cp":             "clinepass",
 	"cu":             "cursor",
 	"cx":             "codex",
@@ -45,6 +47,8 @@ var ProviderAliasMap = map[string]string{
 	"fb":             "freebuff",
 	"fish":           "fish-audio",
 	"fl":             "featherless",
+	"fp":             "free-pi",
+	"freepi":         "free-pi",
 	"fw":             "fireworks",
 	"gb":             "grok-cli",
 	"gc":             "gemini-cli",
@@ -64,6 +68,7 @@ var ProviderAliasMap = map[string]string{
 	"if":             "iflow",
 	"jina":           "jina-ai",
 	"kc":             "kilocode",
+	"ki":             "kenari",
 	"km":             "kimi",
 	"kr":             "kiro",
 	"mimo":           "xiaomi-mimo",
@@ -93,6 +98,7 @@ var ProviderAliasMap = map[string]string{
 	"ns":             "nous",
 	"nv":             "nvidia",
 	"oa":             "openai",
+	"od":             "opendesign",
 	"oc":             "opencode",
 	"ocg":            "opencode-go",
 	"ocz":            "opencode-zen",
@@ -107,6 +113,8 @@ var ProviderAliasMap = map[string]string{
 	"qdcn":           "qoder-cn",
 	"runway":         "runwayml",
 	"stability":      "stability-ai",
+	"syn":            "synthetic",
+	"synthetic-new":  "synthetic",
 	"tg":             "together",
 	"vali":           "volcengine-ark",
 	"vercel":         "vercel-ai-gateway",
@@ -141,6 +149,7 @@ var ProviderAliasMap = map[string]string{
 	"atmo":     "atmorouter",
 	"rc":       "runcrate",
 	"hc":       "hcnsec",
+	"dr":       "deeprelay",
 }
 
 // ResolveAlias returns the canonical provider ID for an alias, or the alias itself if not found.
@@ -149,6 +158,35 @@ func ResolveAlias(alias string) string {
 		return canonical
 	}
 	return alias
+}
+
+// ModelAliasResolution is the resolved form of a 9router model alias: the base
+// model id the request must be sent as plus the thinking config to attach.
+// A zero value means the id is not an alias and should be forwarded unchanged.
+type ModelAliasResolution struct {
+	Model           string // base model id to forward to the provider
+	ThinkingType    string // "enabled"|"disabled"|"" for top-level thinking.type
+	ReasoningEffort string // reasoning_effort value; "" deletes the field
+}
+
+// deepSeekV4ProModelAlias maps the 9router-only deepseek-v4-pro catalog aliases
+// to the base wire model plus the thinking config the request must carry. These
+// ids are not wire ids: deepseek-v4-pro-max asks for maximum reasoning effort,
+// deepseek-v4-pro-none asks for thinking to be disabled. Upstream forwards them
+// as the base model with thinking.type and reasoning_effort at top level
+// (never extra_body).
+var deepSeekV4ProModelAlias = map[string]ModelAliasResolution{
+	"deepseek-v4-pro-max":  {Model: "deepseek-v4-pro", ThinkingType: "enabled", ReasoningEffort: "max"},
+	"deepseek-v4-pro-none": {Model: "deepseek-v4-pro", ThinkingType: "disabled", ReasoningEffort: ""},
+}
+
+// ResolveModelAlias resolves a 9router model alias (e.g. deepseek-v4-pro-max,
+// deepseek-v4-pro-none) to the base model id plus the thinking config the
+// request must carry. Returns ok=false for ids that are not aliases, so the
+// caller forwards the id unchanged.
+func ResolveModelAlias(model string) (ModelAliasResolution, bool) {
+	r, ok := deepSeekV4ProModelAlias[model]
+	return r, ok
 }
 
 // IsNoAuthProvider reports whether a provider is marked noAuth in the registry,

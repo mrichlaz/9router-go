@@ -278,12 +278,13 @@ func TestEnsureClaudeMessagesFor_UsesLaneProvider(t *testing.T) {
 }
 
 // TestEnsureClaudeMessagesFor_zedHaikuUsesAdaptive: Zed's Anthropic lane
-// serves claude-haiku-5-5 with adaptive thinking. The global *claude*haiku*
-// pattern emits the budget shape (thinking.type.enabled + budget_tokens),
-// which Zed rejects with 400 — the exact error this fix ships against. The
-// "zed" lane id must resolve claude-adaptive, while the same id under
-// "anthropic" keeps the budget shape other providers expect. Mirrors upstream
-// open-sse/providers/capabilities.js PROVIDER_CAPABILITIES override semantics
+// serves claude-haiku-5-5 with adaptive thinking. The budget shape
+// (thinking.type.enabled + budget_tokens) is rejected with 400 — the exact
+// error this fix ships against. Upstream 8aef7480 later added the GLOBAL
+// MODEL_CAPABILITIES entry for this id (adaptive-only on every lane; the
+// budget pattern would 400 on the Claude API itself), so the zed pin and the
+// anthropic lane now agree on claude-adaptive. The wire assertions keep both
+// lanes honest. Mirrors upstream open-sse/providers/capabilities.js
 // (see tests/unit/opencode-go-claude-haiku-55-thinking.test.js).
 func TestEnsureClaudeMessagesFor_zedHaikuUsesAdaptive(t *testing.T) {
 	model := "claude-haiku-5-5"
@@ -292,11 +293,8 @@ func TestEnsureClaudeMessagesFor_zedHaikuUsesAdaptive(t *testing.T) {
 		t.Fatalf("zed capability ThinkingFormat = %q, want claude-adaptive", zedCaps.ThinkingFormat)
 	}
 	otherCaps := providers.GetCapabilitiesForModel("anthropic", model)
-	if otherCaps.ThinkingFormat == "claude-adaptive" {
-		t.Fatalf("anthropic capability ThinkingFormat = %q; the override must not leak past the zed lane", otherCaps.ThinkingFormat)
-	}
-	if otherCaps.ThinkingFormat == "" {
-		t.Fatalf("anthropic capability ThinkingFormat is empty, want a budget shape for the same id")
+	if otherCaps.ThinkingFormat != "claude-adaptive" {
+		t.Fatalf("anthropic capability ThinkingFormat = %q, want claude-adaptive (upstream global haiku-5-5 entry)", otherCaps.ThinkingFormat)
 	}
 
 	out := EnsureClaudeMessagesFor([]byte(`{"reasoning_effort":"high","messages":[{"role":"user","content":"hi"}]}`), "zed", model)
@@ -316,19 +314,19 @@ func TestEnsureClaudeMessagesFor_zedHaikuUsesAdaptive(t *testing.T) {
 		t.Errorf("zed output_config.effort missing, want the effort depth (%s)", out)
 	}
 
-	// The same id on another lane must keep its own thinking shape: Zed's
-	// override must not leak into the shared Anthropic conversion.
+	// The anthropic lane resolves the same global entry: adaptive there too,
+	// and never the budget shape the model rejects.
 	otherOut := EnsureClaudeMessagesFor([]byte(`{"reasoning_effort":"high","messages":[{"role":"user","content":"hi"}]}`), "anthropic", model)
 	var other map[string]any
 	if err := json.Unmarshal(otherOut, &other); err != nil {
 		t.Fatal(err)
 	}
 	oth, _ := other["thinking"].(map[string]any)
-	if oth["type"] == "adaptive" {
-		t.Errorf("anthropic thinking.type = %v, want the budget shape (%s)", oth["type"], otherOut)
+	if oth["type"] != "adaptive" {
+		t.Errorf("anthropic thinking.type = %v, want adaptive (%s)", oth["type"], otherOut)
 	}
-	if _, hasBudget := oth["budget_tokens"]; !hasBudget {
-		t.Errorf("anthropic thinking lacks budget_tokens; the override leaked (%s)", otherOut)
+	if _, hasBudget := oth["budget_tokens"]; hasBudget {
+		t.Errorf("anthropic thinking carries budget_tokens = %v; adaptive must have none (%s)", oth["budget_tokens"], otherOut)
 	}
 }
 
@@ -441,6 +439,59 @@ func TestApplyClaudeThinkingDisplayDialectKeys(t *testing.T) {
 			}
 			if tt.want != nil && !reflect.DeepEqual(tt.reqMap, tt.want) {
 				t.Errorf("body = %+v, want %+v", tt.reqMap, tt.want)
+			}
+		})
+	}
+}
+
+func TestSanitizeClaudeThinking(t *testing.T) {
+	tests := []struct {
+		name string
+		in   map[string]any
+		want map[string]any
+	}{
+		{
+			name: "updates display is clamped to summarized",
+			in:   map[string]any{"thinking": map[string]any{"type": "adaptive", "display": "updates"}},
+			want: map[string]any{"thinking": map[string]any{"type": "adaptive", "display": "summarized"}},
+		},
+		{
+			name: "highlights display is clamped to summarized",
+			in:   map[string]any{"thinking": map[string]any{"type": "adaptive", "display": "highlights"}},
+			want: map[string]any{"thinking": map[string]any{"type": "adaptive", "display": "summarized"}},
+		},
+		{
+			name: "none display is clamped to omitted",
+			in:   map[string]any{"thinking": map[string]any{"type": "adaptive", "display": "none"}},
+			want: map[string]any{"thinking": map[string]any{"type": "adaptive", "display": "omitted"}},
+		},
+		{
+			name: "summarized display is preserved",
+			in:   map[string]any{"thinking": map[string]any{"type": "adaptive", "display": "summarized"}},
+			want: map[string]any{"thinking": map[string]any{"type": "adaptive", "display": "summarized"}},
+		},
+		{
+			name: "omitted display is preserved",
+			in:   map[string]any{"thinking": map[string]any{"type": "adaptive", "display": "omitted"}},
+			want: map[string]any{"thinking": map[string]any{"type": "adaptive", "display": "omitted"}},
+		},
+		{
+			name: "disabled thinking strips display",
+			in:   map[string]any{"thinking": map[string]any{"type": "disabled", "display": "summarized"}},
+			want: map[string]any{"thinking": map[string]any{"type": "disabled"}},
+		},
+		{
+			name: "no thinking object leaves body alone",
+			in:   map[string]any{"model": "claude-opus-5-5"},
+			want: map[string]any{"model": "claude-opus-5-5"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			SanitizeClaudeThinking(tt.in)
+			if !reflect.DeepEqual(tt.in, tt.want) {
+				t.Errorf("got %+v, want %+v", tt.in, tt.want)
 			}
 		})
 	}

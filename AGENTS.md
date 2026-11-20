@@ -12,16 +12,21 @@ Whenever you implement features, fix bugs, add providers, update routing logic, 
 - **Local Clone Path**: `/Users/luqmannul.hakim/htdocs/9router`
 
 ### Parity Protocol
-1. **Always Inspect Local Upstream First**:
+1. **Merged-Only Upstream Mandate (Strictly No Speculative Ports)**:
+   - **Port ONLY what is already merged** into upstream's default branch (`main`/`master`) or published in an upstream release tag.
+   - **STRICTLY FORBIDDEN**: Never port from open pull requests, draft PRs, speculative feature proposals, or unverified discussion issues (e.g. open feature threads or experimental detection-evasion ideas).
+   - **Why**: Unmerged upstream PRs and open proposals are unproven in production, frequently rejected upstream, or carry speculative headers/payloads that trigger provider WAF bans (such as GCP 403 on Antigravity or ad-gate lockouts on Free-Pi).
+   - If an issue or contributor requests a feature citing an open upstream PR/issue, refuse or defer it until upstream formally merges, tests, and verifies the change in production.
+2. **Always Inspect Local Upstream First**:
    - Before writing or modifying logic, inspect the corresponding code in `/Users/luqmannul.hakim/htdocs/9router`.
-   - Check upstream git history, PRs, issues, and vitest unit tests in `/Users/luqmannul.hakim/htdocs/9router/tests/` to understand edge cases, headers, and protocol nuances.
-2. **Behavioral Compatibility (100% Contract Match)**:
+   - Check upstream git history, PRs, issues, and vitest unit tests in `/Users/luqmannul.hakim/htdocs/9router/tests/` to understand edge cases, headers, and protocol nuances. Confirm that the reference commit is genuinely part of upstream `main` history (`git -C /Users/luqmannul.hakim/htdocs/9router branch --contains <commit>`).
+3. **Behavioral Compatibility (100% Contract Match)**:
    - Request and response schemas for `/v1/*` (Chat Completions, Messages, Embeddings, Audio, Models).
    - Dashboard endpoints `/api/*` (Connections, Combos, ProxyPools, Settings, ProviderNodes, Usage, Auth).
    - Combo expansion, model fallback, account rotation, and strike-breaker quota handling.
    - SQLite database compatibility (`~/.9router/db/data.sqlite`).
-3. **Changelog Tracking**:
-   - When porting features or fixes, reference the upstream commit/issue/PR in
+4. **Changelog Tracking**:
+   - When porting features or fixes, reference the upstream merged commit/PR in
      your `.changes/<pr-number>-<slug>.md` fragment (e.g. `upstream
      decolua/9router#4197 parity`). **Never write it into `CHANGELOG.md`** — see
      §7.6 for the rule and the reason behind it.
@@ -40,6 +45,46 @@ Some feature issues in this repo are not parity requests against `decolua/9route
 4. **OmniRoute is secondary**. Where it conflicts with `decolua/9router`, the §1 parity rules win; record the deliberate divergence in your `.changes/` fragment (§7.6), never in `CHANGELOG.md`.
 5. **Provider IDs are not portable verbatim.** OmniRoute has its own catalog. Map to `9router-go` provider IDs and obey §3 (strict provider isolation — no cross-provider aliasing or model hijacking).
 6. **Preserve upstream error semantics.** OmniRoute surfaces typed error classes with explicit status codes (e.g. `409 no_credit`); port that distinction rather than collapsing every upstream failure into one generic error.
+
+### Secondary Reference: magpie / magpie-community plugins (Qoder wire contract)
+
+For **Qoder (`qoder`, `qoder-cn`) work only**, `yetone/magpie` and its community
+plugin are a merged-only behavioral reference alongside `decolua/9router`:
+
+- **Core repository**: `https://github.com/yetone/magpie` (default branch `main`).
+  Its built-in Qoder sign-in/requests are retired; what remains is the account
+  migration (`internal/provider/migrate_qoder.go`) and the daily check-in caller
+  (`internal/provider/qoder_checkin.go`).
+- **Authoritative Qoder wire contract**:
+  `https://github.com/magpie-community/plugins/tree/main/packages/qoder` —
+  the `@magpie-community/opencode-qoder-auth` package (v0.2.71 at the reference
+  commit). `packages/qoder/index.mjs` is the request/SSE/queue/check-in
+  implementation; `packages/qoder/README.md` documents every URL, header, error
+  code, model-list rule and retry path. `packages/qoder/*.test.mjs` are the
+  upstream edge-case tests.
+- **Reference commits pinned by this repo**: magpie
+  `acc358f071bf64730eadc1704956f8686a9d7359`, plugins
+  `afe4c086436099db7fb53b7e80ab54d04b654015` (both on `main`, 2026-11-17).
+  Verify newer merges with `git log`/`git branch --contains` before porting.
+
+**magpie Qoder porting protocol**
+1. **Merged-only, same as §1.** Use only commits on the plugin's `main` branch
+   or a published npm release. Never port from an open PR or a discussion.
+2. **The plugin README + tests are the spec.** Read `packages/qoder/README.md`
+   and the relevant `*.test.mjs` first; do not guess Qoder's envelope, queue or
+   error codes from memory.
+3. **Port the contract, not the JavaScript.** Implement in idiomatic Go using
+   the streaming, pooling and typed-struct rules in §4. Do not transliterate
+   `index.mjs` into Go.
+4. **Strict provider isolation still applies.** Qoder and Qoder CN keep their
+   own hosts, credentials, models and account state; neither is ever aliased to
+   the other or to any sibling provider (§3). The ported check-in keeps both
+   sites separate (`internal/qodercheckin`).
+5. **§1 wins on conflict.** Where the plugin disagrees with `decolua/9router`,
+   keep the decolua behavior for the shared gateway contract and record the
+   deliberate divergence in the `.changes/` fragment (§7.6).
+6. **No new dependency.** The Qoder port uses only the standard library and
+   packages already in `go.mod` (§4.F).
 
 ---
 
@@ -101,6 +146,16 @@ Every upstream provider in this repository (`antigravity`, `opencode`, `claude`,
   - Never add artificial `else if (providerId === '...')` blocks in `ProviderDetailView.svelte` to inject models from one provider into another.
   - Buttons like `Import from /models` must only appear for providers that genuinely support dynamic catalog discovery upstream (`cline`, `clinepass`, `qoder`, `qoder-cn`).
 
+### E. Provider Add/Update: Capability & Context-Window Parity Gate (STRICTLY MANDATORY)
+Whenever you **add a provider, add/update a model, or touch routing limits**, you MUST verify the resolved capability and context window against upstream **before** declaring it done. A model that falls to the substring floor (`128000/4096`, `131072/8192`) while a real window exists upstream is a regression, even when every test passes. This rule exists because that exact class shipped `nous/qwen/qwen4-max` at 131k instead of 1M, and ~120 more entries sat on the floor until a full-catalog sweep found them.
+
+1. **Check the resolved value, not the table entry.** Call `providers.GetCapabilitiesDetailForModel(providerID, model)` (and `GetCapabilitiesForModel`) and confirm `ContextWindow`/`MaxOutput` match the source. The resolution precedence is: custom caps → `providerTokenLimits` → `providerCapabilities` → canonical static → `GetCatalogLimits` (models.dev) → pattern/exact caps → `GetModelTokenLimits` (substring) → floor. A row can exist in one table and still lose to an earlier, window-less entry — verify the *effective* result.
+2. **Source of truth for the window is the provider's own feed first.** Where the provider publishes `/v1/models` (or a `modelsFetcher`), that feed's `context_length`/`contextLength`/`limit.context` is authoritative; the live-feed resolver (`internal/handlers/chat/live_catalog_modelsfeed.go`) must read it. Static tables are the accurate *fallback* when the feed is unreachable — not the primary source. Cross-check models.dev per-gateway entries and the upstream merged tables (`open-sse/providers/capabilities.js`, `providerModels.js`) for the static fallback. **Custom nodes included:** an `openai-compatible-*`/`anthropic-compatible-*` connection fetches its *own* configured `baseUrl` feed (`fetchCompatibleNodeModels`, same parser), never the registry provider's catalog — the compatible dispatch case precedes the registry-feed case, and the node's stated limits outrank the static family guess.
+3. **Sync limits across every lane the provider serves.** A model reachable through free/paid/zen/go/reseller lanes (e.g. `opencode`/`opencode-zen`/`opencode-go`, `ag`/`antigravity`) must resolve the same window on each lane. Pin only `ContextWindow`/`MaxOutput` per lane; leave `Reasoning`/`ThinkingFormat` on the upstream-synced resolution so the `thinking_levels.json` fixture (1829 pairs) stays green. Do not force a window onto a deliberate divergence (grok probe, fable adaptive, gemini-web, EOL rows).
+4. **Full sweep, not spot checks.** For any data-correctness change to limits/capabilities, sweep the whole published catalog (`ProviderModels` × `GetCapabilitiesDetailForModel`), not just the provider you were asked about. Classify every floor hit: non-LLM (window N/A), router/web mode, floor-is-the-true-window, real bug with a source, or genuinely unpublished. Fix the ones with a source; never invent a number for the unpublished ones.
+5. **Pin it with a regression test.** Add the model to `internal/providers/catalog_sweep_test.go` (`TestCatalogSweepNoFloorWhereSourceExists`) or a focused table-driven test asserting the exact window. A capability/limit fix without a test that fails on the floor value is not done.
+6. **Catalog reader sanity.** If the model id carries a vendor namespace or `:suffix` (`hf:openai/gpt-oss-120b`, `meta-llama/...:free`), confirm `GetCatalogLimits` resolves it via `catalogBaseID` and that the provider has its models.dev alias in `ProviderAliases` (`together→togetherai`, `github→github-copilot`, `kilo-gateway→kilo`, `codex→openai`). A missing alias silently drops the whole provider's catalog to the floor.
+
 ---
 
 ## 4. Golang Engineering & Optimization Principles
@@ -145,12 +200,18 @@ Every upstream provider in this repository (`antigravity`, `opencode`, `claude`,
 - **Clean JSON Serialization**:
   - Use accurate struct tags (`json:"fieldName,omitempty"`). Omit zero-value fields when required by upstream provider specs.
 
-### D. Code Style, Modularity & Cognitive Complexity
+### D. Code Style, Modularity & Concise Go (`github.com/samber/lo`)
+- **Concise & Expressive Functional Patterns (`github.com/samber/lo`)**:
+  - Always prefer [`github.com/samber/lo`](https://github.com/samber/lo) to eliminate verbose, handwritten loop boilerplate and multi-line conditional assignments. `samber/lo` is already a direct dependency in `go.mod`.
+  - **Slices & Collections**: Use `lo.Map`, `lo.Filter`, `lo.FilterMap`, `lo.FlatMap`, `lo.Contains`, `lo.Find`, `lo.Uniq`, `lo.GroupBy`, and `lo.KeyBy` instead of manual accumulator loops (`var out []T; for ... if ... out = append(out, ...)`).
+  - **Ternary & Defaults**: Use `lo.Ternary(cond, a, b)` instead of multi-line `if/else` variable assignments. Use `lo.Coalesce(val, fallback)` instead of cascading `if val != ""` fallback chains.
+  - **Pointers & References**: Use `lo.ToPtr(v)` and `lo.FromPtr(p)` (or `lo.FromPtrOr(p, defaultVal)`) instead of declaring temporary variables just to take their address (`tmp := v; &tmp`).
+  - **Maps & Sets**: Use `lo.Keys(m)`, `lo.Values(m)`, `lo.PickBy(m, predicate)`, `lo.Invert(m)`, and `lo.Assign(m1, m2)` instead of manual iteration to extract keys or merge maps.
+  - **Batching & Partitioning**: Use `lo.Chunk(slice, size)` and `lo.PartitionBy(slice, predicate)` for cleanly chunking or splitting items.
 - **Cognitive Complexity**: Maintain SonarQube cognitive complexity $\le 15$ per function/method.
 - **Guard Clauses**: Keep the happy path left-aligned using early returns. Avoid nested `if/else` ladders (3+ levels forbidden). Decompose branching into focused private helper functions.
 - **File Size Discipline**: Target files $\le 300$ LoC (modularize files $>400$ LoC into focused files or subpackages).
 - **Dependency Injection**: Use Uber Fx (`go.uber.org/fx`) in `internal/app/` for clean wiring. Usecases and handlers must never perform defensive `nil` checks on injected dependencies—fail fast during startup container initialization.
-- **Functional Helpers**: Prefer [`github.com/samber/lo`](https://github.com/samber/lo) (`lo.Map`, `lo.Filter`, `lo.Contains`, `lo.Ternary`, `lo.ToPtr`) for clean slice operations instead of handwritten boilerplate loops.
 
 ### E. Error Handling
 - **Wrap Errors with `%w`**: Always provide caller context: `fmt.Errorf("receiver.MethodName: %w", err)` or `fmt.Errorf("op: %w", err)`.
@@ -481,9 +542,10 @@ The screen stays for as long as the boot requests take, and the boot requests ar
 
 When tasked with syncing a feature, bugfix, or provider from upstream:
 
-1. **Investigate Upstream**:
+1. **Investigate Upstream (Merged Code Only)**:
+   - Verify that the commit or feature is **already merged into upstream's main branch** (`git -C /Users/luqmannul.hakim/htdocs/9router branch --contains <commit>`). Never sync from open PRs, draft PRs, or open proposal issues (§1).
    ```bash
-   # Check recent upstream commits, tags, or file changes
+   # Check recent upstream commits on main
    git -C /Users/luqmannul.hakim/htdocs/9router log -n 5 --oneline
    # Inspect specific upstream file or test
    cat /Users/luqmannul.hakim/htdocs/9router/open-sse/...
@@ -496,6 +558,10 @@ When tasked with syncing a feature, bugfix, or provider from upstream:
    - Frontend: Convert React logic into Svelte 5 runes (`$state`, `$derived`, `$effect`, `bind:value`).
 4. **Implement & Test**:
    - Backend: Write code in `internal/...` and unit tests in `*_test.go` (table-driven tests using `testing.T`).
+   - **Provider/model add or update**: run the §3.E capability & context-window
+     parity gate — verify the resolved `ContextWindow`/`MaxOutput` against the
+     provider's feed / models.dev / upstream tables, sweep the catalog, and pin a
+     regression test. A floor value where a real window exists is not done.
    - Frontend: Write/update components in `web/src/`, verify `cd web && bun run build`, **and** run `make vet-svelte`.
      `tsc -b` cannot read `.svelte` files, so a Svelte script block calling a function it never imported compiles, lints and bundles clean, then throws a `ReferenceError` the first time a user clicks it (issue #130). `make vet-svelte` is the only gate that sees that class of bug.
 5. **Verify**:
