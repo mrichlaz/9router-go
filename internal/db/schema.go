@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"strings"
@@ -112,6 +113,19 @@ func coreSchema() []tableDef {
 			},
 			indexes: []string{
 				"CREATE INDEX IF NOT EXISTS idx_combo_name ON combos(name)",
+			},
+		},
+		{
+			name: "thoughtSignatures",
+			columns: [][2]string{
+				{"key", "TEXT PRIMARY KEY"},
+				{"signature", "TEXT NOT NULL"},
+				{"family", "TEXT NOT NULL DEFAULT ''"},
+				{"expiresAt", "TEXT NOT NULL"},
+				{"updatedAt", "TEXT NOT NULL"},
+			},
+			indexes: []string{
+				"CREATE INDEX IF NOT EXISTS idx_ts_expires ON thoughtSignatures(expiresAt)",
 			},
 		},
 		{
@@ -366,6 +380,11 @@ var goOnlyColumns = [][3]string{
 	{"apiKeys", "rateLimitRPM", "INTEGER DEFAULT 0"},
 	{"apiKeys", "rateLimitTPM", "INTEGER DEFAULT 0"},
 	{"apiKeys", "rateLimitConcurrency", "INTEGER DEFAULT 0"},
+	// Per-hour and per-day request ceilings. RPM cannot express a reseller's
+	// daily tier without also capping the minute, and a daily ceiling is the
+	// axis an abusive key actually trips.
+	{"apiKeys", "rateLimitRPH", "INTEGER DEFAULT 0"},
+	{"apiKeys", "rateLimitRPD", "INTEGER DEFAULT 0"},
 	// F-1b Budget & queue: cumulative token quota and how long a request may
 	// wait for a concurrency slot before it is refused.
 	{"apiKeys", "tokenQuota", "INTEGER DEFAULT 0"},
@@ -451,6 +470,8 @@ var keiRouterTables = []tableDef{
 			{"limit_tokens", "INTEGER NOT NULL DEFAULT 0"},
 			{"rpm_limit", "INTEGER NOT NULL DEFAULT 0"},
 			{"tpm_limit", "INTEGER NOT NULL DEFAULT 0"},
+			{"rph_limit", "INTEGER NOT NULL DEFAULT 0"},
+			{"rpd_limit", "INTEGER NOT NULL DEFAULT 0"},
 			{"concurrency_limit", "INTEGER NOT NULL DEFAULT 0"},
 			{"period", "TEXT NOT NULL DEFAULT 'monthly'"},
 			{"alert_pct", "INTEGER NOT NULL DEFAULT 80"},
@@ -552,6 +573,21 @@ var keiRouterTables = []tableDef{
 			"CREATE INDEX IF NOT EXISTS idx_audit_chain_seq ON audit_log(chain_id, chain_seq)",
 		},
 	},
+	{
+		// Per-model capability overrides (the dashboard's model editor). A
+		// sparse JSON object per provider+model: absent key = Auto, so one row
+		// is one operator declaration and detection still answers the rest.
+		// It is its own table rather than a customModels kv member because the
+		// editor works on registry models too, which have no kv row at all.
+		name: "model_cap_overrides",
+		columns: [][2]string{
+			{"provider", "TEXT NOT NULL"},
+			{"model", "TEXT NOT NULL"},
+			{"caps_override", "TEXT NOT NULL DEFAULT '{}'"},
+			{"updated_at", "TEXT NOT NULL"},
+		},
+		primaryKey: "PRIMARY KEY (provider, model)",
+	},
 }
 
 // usageLedgerTables are Go-only tables backing the ledger retention in
@@ -636,12 +672,47 @@ var supersededIndexes = []string{
 	"DROP INDEX IF EXISTS idx_uh_clientkey",
 }
 
-// EnsureCoreSchema creates the upstream core tables/indexes when absent,
-// backfills missing columns on existing databases, and seeds the minimal
-// rows a fresh dashboard needs. Safe to call on every startup: every
-// statement is IF NOT EXISTS / OR IGNORE / column-presence-checked, so
-// existing user data is never touched.
+// EnsureCoreSchema brings the database the gateway opened to the shape the
+// runtime expects. The engine is derived from db's own driver so a handle
+// opened outside InitGlobalDatabase (the dbmigrate CLI, ad-hoc tests) picks
+// the right path too.
 func EnsureCoreSchema(db *sql.DB) error {
+	return ensureSchema(db, engineOfHandle(db))
+}
+
+// engineOfHandle inspects db's concrete driver type to pick an engine. The
+// process-wide handle opened by InitGlobalDatabase already records its engine
+// in CurrentEngine, but a handle opened directly (dbmigrate, tests) does not,
+// so we sniff the driver. pgx/stdlib registers *stdlib.Driver; modernc
+// registers *sqlite.Driver.
+func engineOfHandle(db *sql.DB) Engine {
+	if db == nil {
+		return EngineSQLite
+	}
+	drv := db.Driver()
+	if drv == nil {
+		return EngineSQLite
+	}
+	typeStr := fmt.Sprintf("%T", drv)
+	if strings.Contains(typeStr, "stdlib") || strings.Contains(typeStr, "pgx") {
+		return EnginePostgres
+	}
+	return EngineSQLite
+}
+
+// ensureSchema is the single engine dispatch point for schema bootstrap.
+// SQLite keeps the EnsureCoreSchemaSQLite path unchanged; PostgreSQL uses the
+// mirror DDL in schema_postgres.go.
+func ensureSchema(db *sql.DB, engine Engine) error {
+	if engine == EnginePostgres {
+		return schemaPostgres(context.Background(), db)
+	}
+	return ensureSchemaSQLite(db)
+}
+
+// ensureSchemaSQLite is the historical SQLite bootstrap, byte-for-byte what
+// EnsureCoreSchema did before PostgreSQL became a supported engine.
+func ensureSchemaSQLite(db *sql.DB) error {
 	if db == nil {
 		return fmt.Errorf("core schema: nil db")
 	}
@@ -687,7 +758,7 @@ func EnsureCoreSchema(db *sql.DB) error {
 	); err != nil {
 		return fmt.Errorf("core schema: seed settings: %w", err)
 	}
-	if err := BackfillCompressionAnalytics(db); err != nil {
+	if err := BackfillCompressionAnalytics(context.Background(), db); err != nil {
 		return err
 	}
 	return nil

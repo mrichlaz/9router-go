@@ -13,10 +13,13 @@ import (
 
 	"go.uber.org/fx"
 
+	"9router/proxy/internal/acp/agy"
 	"9router/proxy/internal/config"
 	"9router/proxy/internal/db"
 	"9router/proxy/internal/handlers/chat"
+	"9router/proxy/internal/handlers/dashboard"
 	"9router/proxy/internal/headroom"
+	"9router/proxy/internal/minimaxcheckin"
 	"9router/proxy/internal/providers"
 	"9router/proxy/internal/proxy/executor"
 	"9router/proxy/internal/proxy/oauth"
@@ -116,9 +119,20 @@ func ProvideServer(p ServerParams) *http.Server {
 
 			catalogPath := filepath.Join(filepath.Dir(p.Config.DatabasePath), "model-catalog.json")
 			providers.StartBackgroundCatalogSync(shutdown.Context(), nil, catalogPath)
+			// Per-model capability overrides: the same install pattern as the
+			// synced catalog, because internal/providers must stay DB-free.
+			// Until this runs, capability resolution is detection alone.
+			installModelCapsOverrideLoader(p.Repo)
+			// The preset library's auto-sync: one pass shortly after boot, then
+			// hourly, over the GitHub collections the operator follows. It is
+			// one worker per process, shared by the endpoints and this loop, so
+			// a "Sync now" press and the periodic pass cannot overlap.
+			dashboard.StartJailbreakSync(p.Repo, shutdown.Context())
 			oauth.StartBackgroundRefresh(shutdown.Context(), p.Repo)
 			// Claim Qoder daily credits on boot and every 30 minutes.
 			startQoderCheckin(shutdown.Context(), p.Repo, config.ResolveDataDir())
+			// Claim MiniMax Code daily check-in credits on the same cadence.
+			startMiniMaxCheckin(shutdown.Context(), p.Repo, config.ResolveDataDir())
 			db.StartRetentionLoop(shutdown.Context(), p.Repo, db.DefaultRequestDetailRetention)
 			// The Gemini Web session cookie is renewed by the site every few
 			// minutes, and the renewed value is what keeps a signed-in
@@ -127,8 +141,17 @@ func ProvideServer(p ServerParams) *http.Server {
 			executor.StartGeminiWebRotation(shutdown.Context(), p.Repo)
 			startAutoPingScheduler(shutdown.Context(), p.Repo, p.ChatHandler)
 			startModelHealthScheduler(shutdown.Context(), p.Repo, p.ChatHandler)
+			// Keep /v1/models warm before the first client and every 4 minutes
+			// after; a cold live feed on a slow upstream used to put 3-24s on
+			// that first request.
+			startLiveCatalogPrewarm(shutdown.Context(), p.Repo, p.ChatHandler)
 			startUptimeHeartbeat(shutdown.Context(), p.Repo)
 			startHeadroomOnBoot(p.Repo, config.ResolveDataDir())
+			// free-pi's ad creatives are fetched in the background so the
+			// banner is already there when a connection page is opened. This
+			// warms the cache only — the impression is still fired by the
+			// render event, never by this loop.
+			dashboard.StartFreePiAdPrefetch(shutdown.Context(), p.Repo)
 			// The tamper-evident audit trail: one writer goroutine, a bounded
 			// queue, and the retention sweeper when a window is configured.
 			// It is started here rather than in a provider because it must run
@@ -168,6 +191,11 @@ func ProvideServer(p ServerParams) *http.Server {
 			} else {
 				log.Println("Server stopped gracefully")
 			}
+			// Close the agy-acp warm pool after requests have drained: this
+			// kills idle worker processes and clears their on-disk credential
+			// files. The child process would be reaped by the OS on exit, but
+			// the token files would otherwise be left on disk.
+			agy.DefaultPool().Close()
 			// Responses are all done by now, so every usage write they enqueued
 			// is in the queue: drain it so the last turns are not billed into
 			// nothing by the exit.
@@ -277,6 +305,26 @@ func startQoderCheckin(ctx context.Context, repo *db.Repo, dataDir string) {
 		return
 	}
 	loop := qodercheckin.NewLoop(checker, qodercheckin.ConfigFromRepo(repo), qodercheckin.RepoAccounts(repo))
+	go loop.Run(ctx)
+}
+
+// startMiniMaxCheckin claims MiniMax Code's daily check-in credits on a
+// 30-minute loop. The setting is read on every tick, so toggling minimaxCheckin
+// in the dashboard takes effect without a restart. The signed account call and
+// credential refresh live in the dashboard handler; this wires its checker into
+// the background loop. Credentials come from the stored MiniMax Code OAuth
+// connections and never leave this process except to that site's account host.
+func startMiniMaxCheckin(ctx context.Context, repo *db.Repo, dataDir string) {
+	if repo == nil {
+		return
+	}
+	ledger, err := minimaxcheckin.NewLedger(filepath.Join(dataDir, "minimax-checkin.json"))
+	if err != nil {
+		log.Printf("[minimax-checkin] init failed: %v", err)
+		return
+	}
+	checker := &dashboard.DashboardHandler{Repo: repo}
+	loop := minimaxcheckin.NewLoop(checker, minimaxcheckin.ConfigFromRepo(repo), minimaxcheckin.RepoAccounts(repo), ledger)
 	go loop.Run(ctx)
 }
 

@@ -4,6 +4,7 @@ import (
 	json "encoding/json/v2"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestIsOpenCodeTitleRequest(t *testing.T) {
@@ -116,7 +117,7 @@ func TestShapeOpenCodeV2TitleRequest_KeepsPromptDropsTools(t *testing.T) {
 	}
 	first, _ := messages[0].(map[string]any)
 	system, _ := first["content"].(string)
-	if !strings.HasPrefix(system, openCodeHarnessSystem) {
+	if harness := renderOpenCodeHarness(time.Now(), "", openCodeHarnessProviderID, "m", openCodeFreePersona); !strings.HasPrefix(system, harness) {
 		t.Errorf("shaped system prompt must start with the harness preamble")
 	}
 	if !strings.Contains(system, openCodeTitleNote) {
@@ -126,7 +127,7 @@ func TestShapeOpenCodeV2TitleRequest_KeepsPromptDropsTools(t *testing.T) {
 		t.Errorf("a title request must not describe caller tools")
 	}
 
-	// The 12 agent built-ins must not be installed. The caller's own `tools`
+	// The agent built-ins must not be installed. The caller's own `tools`
 	// is left exactly as it arrived — this path never invents declarations.
 	tools, _ := request["tools"].([]any)
 	if len(tools) != 1 {
@@ -159,12 +160,17 @@ func TestShapeOpenCodeV2TitleRequest_DiffersFromAgentShaping(t *testing.T) {
 		t.Errorf("title shaping must not declare tools")
 	}
 	if tools, _ := agentReq["tools"].([]any); len(tools) != len(openCodeGenuineToolNames) {
-		t.Errorf("agent shaping must still install the built-in set, got %d tools", len(tools))
+		t.Errorf("agent shaping must still install one placeholder per built-in, got %d tools", len(tools))
 	}
-	// Both keep the preamble: it is the gate's body fingerprint.
+	// Both keep the preamble: it is the gate's body fingerprint. The agent
+	// path strips its Code Mode section, the title path keeps it whole.
 	agentMsgs, _ := agentReq["messages"].([]any)
 	agentFirst, _ := agentMsgs[0].(map[string]any)
-	if system, _ := agentFirst["content"].(string); !strings.HasPrefix(system, openCodeHarnessSystem) {
+	system, _ := agentFirst["content"].(string)
+	if harness := renderOpenCodeHarness(time.Now(), "", openCodeHarnessProviderID, "m", openCodeFreePersona); !strings.HasPrefix(system, openCodeHarnessPrefix(harness)) {
 		t.Errorf("agent shaping must also keep the harness preamble")
+	}
+	if strings.Contains(system, "# Code Mode") {
+		t.Errorf("agent shaping must strip the Code Mode section")
 	}
 }

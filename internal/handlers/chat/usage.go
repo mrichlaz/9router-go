@@ -25,13 +25,15 @@ import (
 	"9router/proxy/internal/usagetracker"
 )
 
-// shouldLogRequestDetail checks if request detail logging is enabled by settings.
-func shouldLogRequestDetail(repo *db.Repo, isError bool) bool {
-	if repo == nil {
+// shouldLogRequestDetail reports whether a request detail row may be written.
+// The settings row is the request's own holder, so the check costs no read of
+// its own on the request path.
+func (h *ChatHandler) shouldLogRequestDetail(ctx context.Context, isError bool) bool {
+	if h == nil || h.Repo == nil {
 		return true
 	}
-	settings, err := repo.GetSettings()
-	if err != nil || settings == nil {
+	settings := h.settingsForRequest(ctx)
+	if settings == nil {
 		return true
 	}
 	if settings.ObservabilityMode == "off" {
@@ -161,6 +163,16 @@ func (h *ChatHandler) LogFailure(
 			failurePayload["attempts"] = attempts
 		}
 	}
+	// The settings read decides whether a row is written at all, so the mask
+	// runs only then: observability "off" pays no scan for a payload that is
+	// never stored. A failed request is the one an operator re-reads most, and
+	// its row goes to disk like any other — mask the pasted credentials out of
+	// it before the marshal.
+	logDetail := h.shouldLogRequestDetail(ctx, true)
+	if logDetail {
+		failurePayload = redactStoredSecrets(failurePayload)
+	}
+
 	reqData, marshalErr := json.Marshal(failurePayload)
 	if marshalErr != nil {
 		return
@@ -173,8 +185,6 @@ func (h *ChatHandler) LogFailure(
 	failureModel, failureConn := info.Model, info.ConnectionID
 	failureData := string(reqData)
 	failureAPIKey, failureEndpoint := info.APIKey, info.Endpoint
-
-	logDetail := shouldLogRequestDetail(h.Repo, true)
 
 	enqueueUsageWrite(func() {
 		if logDetail {
@@ -489,13 +499,21 @@ func (h *ChatHandler) logUsage(ctx context.Context, info *UsageLogInfo, usage *t
 			detailPayload["attempts"] = attempts
 		}
 	}
+	// The settings read decides the row's fate: the mask runs only when a row
+	// will actually be written, so "off"/"errors_only" on a success pays no
+	// scan for a payload that is never stored. The row goes to disk, so a
+	// credential the client pasted is masked out of it before the marshal.
+	logDetail := h.shouldLogRequestDetail(ctx, false)
+	if logDetail {
+		detailPayload = redactStoredSecrets(detailPayload)
+	}
 	reqData, err := json.Marshal(detailPayload)
 	if err != nil {
 		log.Error("usage", "marshal request detail failed", "error", err)
 		return
 	}
-	// The settings read decides the row's fate now; only the write leaves.
-	if shouldLogRequestDetail(h.Repo, false) {
+	// Only the write leaves.
+	if logDetail {
 		detailRepo := h.Repo
 		detailID, detailProvider := reqID, info.Provider
 		detailModel, detailConn := info.Model, info.ConnectionID
@@ -579,18 +597,88 @@ func extractContent(content any) string {
 	case string:
 		return v
 	case []any:
-		parts := make([]string, 0, len(v))
+		// One shared budget for the whole array: constants.MaxMessageContentLen
+		// is the cap the caller applies anyway. Every append is cut to what is
+		// left of it, so neither many blocks nor one oversized block can grow
+		// past it — building a preview the caller would throw away buys nothing.
+		var b strings.Builder
 		for _, block := range v {
-			if m, ok := block.(map[string]any); ok {
-				if text, ok := m["text"].(string); ok {
-					parts = append(parts, text)
-				}
+			if b.Len() >= constants.MaxMessageContentLen {
+				b.WriteString(" ...")
+				break
+			}
+			m, ok := block.(map[string]any)
+			if !ok {
+				continue
+			}
+			// A Claude block carries its text under text/thinking/tool_use.input/
+			// tool_result.content, never all under "text". Reading only "text"
+			// logged every tool turn as an empty message, so the detail view
+			// showed a 186k-token request as twenty empty rows and a lost tool
+			// result could not be diagnosed from it.
+			switch blockType(m) {
+			case "tool_use":
+				// Name only. The arguments are already logged by the entry
+				// builder as `name#hash8` (toolCallSignature), and serialising
+				// an arbitrary tool payload here would allocate in proportion to
+				// a body the preview is about to discard.
+				name, _ := m["name"].(string)
+				writePreview(&b, "[tool_use "+truncateDetailText(name, 100, "...")+"]")
+			case "tool_result":
+				// A string is the shape a tool result actually has; anything
+				// else gets a marker rather than a recursive walk of a payload
+				// this preview would discard anyway.
+				out, _ := m["content"].(string)
+				writePreview(&b, "[tool_result "+truncateDetailText(out, 400, "...")+"]")
+			case "thinking":
+				// Checked assertion: a thinking block whose payload is null or
+				// not a string used to panic the very request this log describes.
+				thought, _ := m["thinking"].(string)
+				writePreview(&b, "[thinking "+truncateDetailText(thought, 200, "...")+"]")
+			}
+			if text, ok := m["text"].(string); ok {
+				writePreview(&b, truncateDetailText(text, constants.MaxMessageContentLen, "..."))
 			}
 		}
-		return strings.Join(parts, " ")
+		return b.String()
 	default:
 		return fmt.Sprintf("%v", content)
 	}
+}
+
+// writePreview appends one separator-prefixed fragment, cut to whatever is left
+// of the shared budget. The cut happens before the copy, so a fragment the
+// budget cannot hold is never built.
+func writePreview(b *strings.Builder, fragment string) {
+	remaining := constants.MaxMessageContentLen - b.Len()
+	if remaining <= 0 {
+		return
+	}
+	if b.Len() > 0 {
+		b.WriteString(" ")
+		remaining--
+	}
+	if len(fragment) > remaining {
+		fragment = truncateDetailText(fragment, remaining, "")
+	}
+	b.WriteString(fragment)
+}
+
+// blockType names a content block by its own type field, falling back to the
+// key that carries its payload for clients that omit it.
+func blockType(m map[string]any) string {
+	if t, ok := m["type"].(string); ok && t != "" {
+		return t
+	}
+	switch {
+	case m["input"] != nil:
+		return "tool_use"
+	case m["tool_use_id"] != nil:
+		return "tool_result"
+	case m["thinking"] != nil:
+		return "thinking"
+	}
+	return ""
 }
 
 // upsertDailyUsage reads the existing daily aggregate, merges new tokens, and upserts.
@@ -793,6 +881,8 @@ func resolveCompressionMode(ts *shared.TokenSaverConfig) string {
 	hasPonytail := false
 	hasADHD := false
 	hasHeadroom := false
+	hasDedup := false
+	hasCompact := false
 
 	if ts != nil {
 		hasRTK = ts.RTKEnabled()
@@ -800,6 +890,8 @@ func resolveCompressionMode(ts *shared.TokenSaverConfig) string {
 		hasPonytail = ts.PonytailEnabled()
 		hasADHD = ts.ADHDEnabled()
 		hasHeadroom = ts.HeadroomEnabled()
+		hasDedup = ts.DedupEnabled()
+		hasCompact = ts.CompactEnabled()
 	}
 
 	personaCount := 0
@@ -814,9 +906,15 @@ func resolveCompressionMode(ts *shared.TokenSaverConfig) string {
 	}
 
 	// "stacked" means more than one distinct stage acted on the same request:
-	// RTK, headroom and the style prompts are all separate stages.
+	// RTK, dedup, headroom and the style prompts are all separate stages.
 	stageCount := personaCount
 	if hasRTK {
+		stageCount++
+	}
+	if hasDedup {
+		stageCount++
+	}
+	if hasCompact {
 		stageCount++
 	}
 	if hasHeadroom {
@@ -830,6 +928,12 @@ func resolveCompressionMode(ts *shared.TokenSaverConfig) string {
 	}
 	if hasRTK {
 		return "rtk"
+	}
+	if hasDedup {
+		return "dedup"
+	}
+	if hasCompact {
+		return "compact"
 	}
 	if hasCaveman {
 		return "caveman"

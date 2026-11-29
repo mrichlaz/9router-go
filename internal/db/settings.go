@@ -135,6 +135,33 @@ type CapacityAdapterEntry struct {
 	Models     []string `json:"models"`
 }
 
+// PerModelRateLimitSettings is the stored configuration for per-model caps on
+// custom providers. Every field is optional; an absent block means "not
+// configured", which the resolver reads as its built-in default.
+type PerModelRateLimitSettings struct {
+	// Enabled gates the whole feature. Nil means "on" — the limit only ever
+	// applies to custom providers, and the default is generous enough that an
+	// operator who never touched this should not notice it.
+	Enabled  *bool `json:"enabled,omitempty"`
+	Limit    int   `json:"limit,omitempty"`
+	WindowMs int   `json:"windowMs,omitempty"`
+	// Overrides keys by provider id, or by "provider/model" for a single model.
+	Overrides map[string]*PerModelRateLimitOverride `json:"overrides,omitempty"`
+}
+
+// PerModelRateLimitOverride narrows or widens the limit for one provider or one
+// provider+model. A nil field inherits from the enclosing block.
+type PerModelRateLimitOverride struct {
+	Enabled  *bool `json:"enabled,omitempty"`
+	Limit    int   `json:"limit,omitempty"`
+	WindowMs int   `json:"windowMs,omitempty"`
+}
+
+// TotalRequestTimeoutSetting is the settings key for the end-to-end request
+// bound. It lives beside the parser that reads it, so the key is named once
+// instead of in a literal the parser and a caller could drift apart on.
+const TotalRequestTimeoutSetting = "totalRequestTimeoutMs"
+
 // SettingsData represents token saver, combo routing, and general settings stored in the settings table.
 type SettingsData struct {
 	RTKEnabled              bool            `json:"rtkEnabled"`
@@ -175,34 +202,63 @@ type SettingsData struct {
 	// with no dependency, "external" posts to HeadroomUrl. Empty means "builtin",
 	// so an existing settings row that never set the field gets the in-process
 	// engine rather than a proxy nobody installed.
-	HeadroomEngine          string `json:"headroomEngine,omitempty"`
-	HeadroomCodeAware       bool   `json:"headroomCodeAware"`
-	HeadroomKompress        bool   `json:"headroomKompress"`
-	HeadroomTimeoutMs       int    `json:"headroomTimeoutMs"`
-	SemanticCacheEnabled    bool   `json:"semanticCacheEnabled"`
-	SemanticCacheTTL        int    `json:"semanticCacheTTL,omitempty"`
-	SemanticCacheMaxEntries int    `json:"semanticCacheMaxEntries,omitempty"`
+	HeadroomEngine    string `json:"headroomEngine,omitempty"`
+	HeadroomCodeAware bool   `json:"headroomCodeAware"`
+	HeadroomKompress  bool   `json:"headroomKompress"`
+	HeadroomTimeoutMs int    `json:"headroomTimeoutMs"`
+	ReaAllowEnabled   bool   `json:"reaAllowEnabled"`
+	// ToolDedupEnabled folds a tool result that repeats an identical earlier
+	// one in the same conversation into a short reference. Off by default:
+	// it rewrites request content, so the operator turns it on.
+	ToolDedupEnabled bool `json:"toolDedupEnabled"`
+	// CompactEnabled folds tool outputs older than the protected head and tail
+	// of the conversation into head/tail stubs once the request exceeds the
+	// serving model's context budget. Off by default: like the other lossy
+	// savers, it rewrites request content, so the operator turns it on.
+	CompactEnabled bool `json:"compactEnabled"`
+	// PromptCacheEnabled arms the exact-match response cache on its own
+	// switch. It used to be reachable only through SemanticCacheEnabled, which
+	// made the safest cache layer hostage to the riskiest one; every reference
+	// router (OpenRouter, Cloudflare AI Gateway, LiteLLM) ships exact matching
+	// as its own setting. Off by default, like the semantic cache.
+	PromptCacheEnabled      bool `json:"promptCacheEnabled"`
+	SemanticCacheEnabled    bool `json:"semanticCacheEnabled"`
+	SemanticCacheTTL        int  `json:"semanticCacheTTL,omitempty"`
+	SemanticCacheMaxEntries int  `json:"semanticCacheMaxEntries,omitempty"`
 	// ClaudeCacheTTL picks the prompt-cache window for the head anchors 9router
 	// writes onto Claude requests: "5m" (default) or "1h". The two are billed
 	// differently — a cache write costs 1.25x at 5m and 2x at 1h — and which is
 	// cheaper depends on how long the operator's sessions pause between turns.
 	// Empty means "5m", so a row that never set it keeps the default.
-	ClaudeCacheTTL             string                          `json:"claudeCacheTtl,omitempty"`
-	AutoUpdate                 bool                            `json:"autoUpdate"`
-	FallbackStrategy           string                          `json:"fallbackStrategy,omitempty"`
-	StickyRoundRobinLimit      int                             `json:"stickyRoundRobinLimit,omitempty"`
-	ForceFallback              bool                            `json:"forceFallback,omitempty"`
-	ComboStrategy              string                          `json:"comboStrategy,omitempty"`
-	ComboStickyRoundRobinLimit int                             `json:"comboStickyRoundRobinLimit,omitempty"`
-	SeatAttemptBudgetMs        int                             `json:"seatAttemptBudgetMs,omitempty"`
-	ComboStrategies            map[string]ComboStrategy        `json:"comboStrategies,omitempty"`
-	ProviderStrategies         map[string]ProviderStrategy     `json:"providerStrategies,omitempty"`
-	CapacityAdapter            map[string]CapacityAdapterEntry `json:"capacityAdapter,omitempty"`
-	ProviderOverrides          map[string]ProviderOverrides    `json:"providerOverrides,omitempty"`
-	EnableObservability        bool                            `json:"enableObservability"`
-	ObservabilityMode          string                          `json:"observabilityMode,omitempty"`
-	RetentionDays              int                             `json:"retentionDays,omitempty"`
-	MaxRequestRecords          int                             `json:"maxRequestRecords,omitempty"`
+	ClaudeCacheTTL             string `json:"claudeCacheTtl,omitempty"`
+	AutoUpdate                 bool   `json:"autoUpdate"`
+	FallbackStrategy           string `json:"fallbackStrategy,omitempty"`
+	StickyRoundRobinLimit      int    `json:"stickyRoundRobinLimit,omitempty"`
+	ForceFallback              bool   `json:"forceFallback,omitempty"`
+	ComboStrategy              string `json:"comboStrategy,omitempty"`
+	ComboStickyRoundRobinLimit int    `json:"comboStickyRoundRobinLimit,omitempty"`
+	SeatAttemptBudgetMs        int    `json:"seatAttemptBudgetMs,omitempty"`
+	// ComboMemberAttemptCap bounds the failed accounts one combo member may
+	// spend before the combo moves on. Off (0) by default: enabling it shortens
+	// a member's chance to find a healthy account, which is an operator's
+	// decision, not a default. See ComboMemberAttemptCapFor.
+	ComboMemberAttemptCap int `json:"comboMemberAttemptCap,omitempty"`
+	// TotalRequestTimeoutMs bounds one chat request end to end, headers plus
+	// body. Off (0) by default: it exists to reclaim a hung upstream, not to
+	// cut a slow one, and enabling it is the operator's call.
+	TotalRequestTimeoutMs int                             `json:"totalRequestTimeoutMs,omitempty"`
+	ComboStrategies       map[string]ComboStrategy        `json:"comboStrategies,omitempty"`
+	ProviderStrategies    map[string]ProviderStrategy     `json:"providerStrategies,omitempty"`
+	CapacityAdapter       map[string]CapacityAdapterEntry `json:"capacityAdapter,omitempty"`
+	ProviderOverrides     map[string]ProviderOverrides    `json:"providerOverrides,omitempty"`
+	// PerModelRateLimit caps requests per model on CUSTOM providers, so one hot
+	// model cannot drain a shared endpoint's quota. Nil means "not configured",
+	// which the resolver reads as the built-in default.
+	PerModelRateLimit   *PerModelRateLimitSettings `json:"perModelRateLimit,omitempty"`
+	EnableObservability bool                       `json:"enableObservability"`
+	ObservabilityMode   string                     `json:"observabilityMode,omitempty"`
+	RetentionDays       int                        `json:"retentionDays,omitempty"`
+	MaxRequestRecords   int                        `json:"maxRequestRecords,omitempty"`
 	// UsageHistoryRetentionDays bounds how far back the usage ledger is kept.
 	// It is a separate knob from RetentionDays on purpose: that one governs
 	// requestDetails, which is diagnostics nothing bills from, while this one
@@ -221,6 +277,18 @@ type SettingsData struct {
 	UptimeKumaEnabled  bool   `json:"uptimeKumaEnabled,omitempty"`
 	UptimeKumaPushURL  string `json:"uptimeKumaPushUrl,omitempty"`
 	UptimeKumaInterval int    `json:"uptimeKumaInterval,omitempty"`
+	// White-label branding (Settings > White-label branding card). Empty means
+	// the project default: the sidebar and login screen fall back to the
+	// built-in name and favicon. LoginLogo and TrayIcon stay separate from
+	// AppLogoUrl because the login tile and the tray render at different sizes
+	// and may be a different mark entirely.
+	AppName        string `json:"appName,omitempty"`
+	AppLogoURL     string `json:"appLogoUrl,omitempty"`
+	AppDescription string `json:"appDescription,omitempty"`
+	AppTagline     string `json:"appTagline,omitempty"`
+	LoginLogoURL   string `json:"loginLogo,omitempty"`
+	TrayAppName    string `json:"trayAppName,omitempty"`
+	TrayIconURL    string `json:"trayIcon,omitempty"`
 }
 
 // ProviderThinking is one provider's operator reasoning override, mirroring
@@ -275,6 +343,8 @@ func DefaultSettings() *SettingsData {
 		SemanticCacheEnabled:    false,
 		SemanticCacheTTL:        1440,
 		SemanticCacheMaxEntries: 1000,
+		CompactEnabled:          false,
+		PromptCacheEnabled:      false,
 		AutoUpdate:              false,
 		CapacityAdapter: map[string]CapacityAdapterEntry{
 			"vision":     {Enabled: true, RoundRobin: false, Models: []string{}},
@@ -334,6 +404,30 @@ func cloneSettings(s *SettingsData) *SettingsData {
 	out.CapacityAdapter = cloneCapacityAdapters(s.CapacityAdapter)
 	out.ProviderOverrides = cloneProviderOverrides(s.ProviderOverrides)
 	out.ProviderThinking = cloneProviderThinking(s.ProviderThinking)
+	out.PerModelRateLimit = clonePerModelRateLimit(s.PerModelRateLimit)
+	return &out
+}
+
+// clonePerModelRateLimit deep-copies the per-model cap block. Every other map
+// in SettingsData is copied here, and this one is no exception: the cached
+// settings value is shared, and a caller that wrote into Overrides it was
+// handed would change the answer every other reader sees.
+func clonePerModelRateLimit(s *PerModelRateLimitSettings) *PerModelRateLimitSettings {
+	if s == nil {
+		return nil
+	}
+	out := *s
+	if s.Overrides != nil {
+		out.Overrides = make(map[string]*PerModelRateLimitOverride, len(s.Overrides))
+		for k, v := range s.Overrides {
+			if v == nil {
+				out.Overrides[k] = nil
+				continue
+			}
+			ov := *v
+			out.Overrides[k] = &ov
+		}
+	}
 	return &out
 }
 

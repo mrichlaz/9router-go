@@ -38,6 +38,26 @@ curl http://localhost:20130/health
 ./9router-go version
 ```
 
+## Release assets
+
+Every release publishes one binary per target, plus the checksums:
+
+| Asset | Platform |
+|---|---|
+| `9router-go-linux-amd64` | Linux x86-64 |
+| `9router-go-linux-amd64-noavx` | Linux x86-64, baseline CPU (no AVX) |
+| `9router-go-linux-arm64` | Linux ARM64 |
+| `9router-go-darwin-amd64` | macOS Intel |
+| `9router-go-darwin-arm64` | macOS Apple silicon |
+| `9router-go-windows-amd64.exe` | Windows x86-64 |
+| `9router-go-tray-windows-amd64.exe` | Windows tray companion |
+| `9router-go-android-arm64` | Android ARM64 — the gateway the Android app replaces in place, verified against `SHA256SUMS.txt` |
+| `SHA256SUMS.txt` | Checksums for every asset above |
+
+The Android asset is not an APK: the Android app downloads it, verifies it,
+writes it to `<DATA_DIR>/bin/lib9router.so`, and the next gateway start runs
+it — the app updates its gateway without installing a new APK.
+
 Override only when you need something different (`PORT`, `DATA_DIR`/`DB_PATH` — there are no `--port` flags):
 
 ```bash
@@ -95,6 +115,47 @@ docker run -d --name 9router-go --restart unless-stopped \
 
 Experimental builds are marked **Pre-release** and never offered to a normal
 install; Docker Hub tags them `exp` (`luqmenul/9router-go:exp`), never `latest`.
+
+## OpenWrt
+
+`9router-go` ships as an `opkg` package for **OpenWrt 18.06 and later**, with an
+optional LuCI page and a feed for `opkg upgrade`:
+
+```sh
+echo "src/gz 9router-go https://luqman-v1.github.io/9router-go/openwrt/$(. /etc/openwrt_release && echo "$DISTRIB_ARCH")" \
+	>> /etc/opkg/customfeeds.conf
+opkg update && opkg install 9router-go luci-app-9router-go
+```
+
+Built per `DISTRIB_ARCH`, the names 18.06 and later actually report: `x86_64`,
+`i386_pentium4`, `aarch64_generic`, `aarch64_cortex-a53`,
+`aarch64_cortex-a72`, `arm_cortex-a7_neon-vfpv4`, `arm_cortex-a15_neon-vfpv4`,
+`arm_cortex-a9_vfpv3`. **32-bit MIPS is not supported** (ramips
+`mipsel_24kc`, ath79 `mips_24kc`, lantiq): the blocker is the pure-Go SQLite
+driver, which has no mips port, so those routers have no install path at all —
+package or otherwise.
+
+The LuCI page is a Lua app on the 18.06 baseline; on 21.02 and later it needs
+the compatibility shim:
+
+```sh
+opkg install luci-compat
+```
+
+The package is configured in UCI (`/etc/config/9router-go`) or on the LuCI page
+under **Services → 9router-go** — port, `host`, `data_dir`, `auto_update`,
+`jwt_secret`, and two settings that only exist on this platform:
+
+| Option | Effect |
+|---|---|
+| `healthcheck`, `healthcheck_threshold`, `healthcheck_timeout` | A once-a-minute `/health` probe (installed as a cron job, on by default) that restarts the gateway after N consecutive failures — the wedged-listener case procd respawn does not catch. `0` disables it. |
+| `open_lan` | Opens an idempotent `uci-firewall` rule so the dashboard is reachable from the LAN when `host` binds every address. `0` (the default) leaves LAN access closed; operators open it deliberately. |
+
+`data_dir` must live on writable storage that survives a sysupgrade (`/opt`),
+not `/tmp`: the SQLite database, the downloaded `cloudflared` binary and the
+runtime copy of the gateway all sit there. Full details — self-update versus
+`opkg upgrade`, the database backup helper, tunnels — in
+[docs/OPENWRT.md](https://github.com/luqman-v1/9router-go/blob/main/docs/OPENWRT.md).
 
 ## Building from source
 

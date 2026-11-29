@@ -74,6 +74,7 @@ export const NAV_GROUPS: NavGroup[] = [
     id: 'main',
     entries: [
       { kind: 'link', id: 'endpoint', label: 'Endpoint & Key', icon: 'api' },
+      { kind: 'link', id: 'playground', label: 'Playground', icon: 'play_circle' },
       { kind: 'link', id: 'connections', label: 'Providers', icon: 'dns' },
       { kind: 'link', id: 'combos', label: 'Combo & Vision Adapter', icon: 'layers' },
       { kind: 'link', id: 'analytics', label: 'Usage', icon: 'bar_chart' },
@@ -111,6 +112,7 @@ export const NAV_GROUPS: NavGroup[] = [
         ],
       },
       { kind: 'link', id: 'proxy-pools', label: 'Proxy Pools', icon: 'lan' },
+      { kind: 'link', id: 'model-breakers', label: 'Model Breakers', icon: 'bolt' },
       { kind: 'link', id: 'skills', label: 'Skills', icon: 'extension' },
       // Console Log and Settings sit last on purpose: they are the two entries
       // an operator reaches for after everything else, and Settings is the one

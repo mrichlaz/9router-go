@@ -37,6 +37,58 @@ const StatusClientClosedRequest = 499
 // Single-sourced so the combo and account-fallback paths cannot drift apart.
 const clientClosedBody = `{"error":{"message":"client closed request","type":"client_closed_request","code":499}}`
 
+// persistAutoclawCredentials writes the tokens rotated during a chat request
+// back to the connection row. AutoClaw rotates refresh_token on every call;
+// leaving the consumed token on the row breaks the next request once the
+// refresher's dedup cache expires.
+func (h *ChatHandler) persistAutoclawCredentials(ctx context.Context, connectionID, accessToken, refreshToken string) error {
+	if h.Repo == nil || connectionID == "" {
+		return nil
+	}
+	conn, err := h.Repo.GetProviderConnectionByID(connectionID)
+	if err != nil || conn == nil {
+		return fmt.Errorf("load connection %s: %w", connectionID, err)
+	}
+	raw := map[string]any{}
+	if conn.Data != "" {
+		if err := json.Unmarshal([]byte(conn.Data), &raw); err != nil {
+			return fmt.Errorf("decode connection data: %w", err)
+		}
+	}
+	deviceID := ""
+	appKey := ""
+	if old, _ := raw["apiKey"].(string); old != "" {
+		if parts := strings.SplitN(old, "|", 3); len(parts) > 1 {
+			deviceID = strings.TrimSpace(parts[1])
+		}
+		if parts := strings.SplitN(old, "|", 3); len(parts) > 2 {
+			appKey = strings.TrimSpace(parts[2])
+		}
+	}
+	// Older rows stored an access token in apiKey, so the pipe format is
+	// absent. Recover the device id from providerSpecificData and fall back
+	// to the client's constant app key rather than writing "bare||".
+	if deviceID == "" {
+		if specific, ok := raw["providerSpecificData"].(map[string]any); ok {
+			deviceID, _ = specific["deviceId"].(string)
+		}
+	}
+	if appKey == "" {
+		appKey = "38d2391985e2369a5fb8227d8e6cd5e5"
+	}
+	// The refreshed token arrives as "Bearer <jwt>"; the credential format
+	// stores the bare token in apiKey's first field.
+	bare := strings.TrimPrefix(refreshToken, "Bearer ")
+	raw["apiKey"] = bare + "|" + deviceID + "|" + appKey
+	raw["refreshToken"] = bare
+	raw["accessToken"] = accessToken
+	encoded, err := json.Marshal(raw)
+	if err != nil {
+		return fmt.Errorf("encode connection data: %w", err)
+	}
+	return h.Repo.UpdateConnectionData(ctx, connectionID, string(encoded))
+}
+
 // borrowZenKeyForGo returns the identity and key of an active opencode-zen
 // connection for the paid go lane, which shares the same backend account.
 // Only used when no go connection exists at all; resolution goes through the
@@ -73,6 +125,9 @@ func (h *ChatHandler) handleAccountFallback(
 	if FallbackAttemptRecorderFrom(ctx) == nil {
 		ctx = WithFallbackAttemptRecorder(ctx, NewFallbackAttemptRecorder())
 	}
+	// Per-model admission moved into tryForwardWithConnection, which every
+	// dispatch path (this one, the combo loops, fusion) calls: one choke
+	// point instead of one per path.
 	body = repairToolCallIDsInJSON(body)
 	if pinnedConnectionID != "" {
 		connObj, connData, err := h.getBestConnectionWithContext(ctx, provider, pinnedConnectionID, nil, model)
@@ -259,16 +314,34 @@ func (h *ChatHandler) handleAccountFallback(
 			continue
 		}
 		attemptStart := time.Now()
+		params := forwardRequestParams{
+			Ctx: ctx, W: w, Provider: provider, Model: model,
+			ConnectionID: connObj.ID, ConnName: connObjName(connObj), ConnEmail: connObjEmail(connObj),
+			ConnData: connData, Body: body, Attempts: attemptCount(ctx),
+			IsStream: isStream, TranslateResponse: translateResponse, Endpoint: endpoint,
+		}
+		// Count the attempt as load while it runs, including a long streaming
+		// reply: least-busy reads these counts. The release below reports the
+		// outcome, so a key that refused is deprioritized for a while.
+		leastBusy.notePick(connObj.ID)
 		forwardErr := func() error {
 			// Released when the attempt ends, which for a stream is when the
-			// upstream body is fully copied to the client.
+			// upstream body is fully copied to the client. The pool walk below
+			// re-enters the forward on this same credential, so it stays inside
+			// the slot: the ceiling counts requests on the account, not egresses.
 			defer releaseSlot()
-			return h.tryForwardWithConnection(forwardRequestParams{
-				Ctx: ctx, W: w, Provider: provider, Model: model,
-				ConnectionID: connObj.ID, ConnName: connObjName(connObj), ConnEmail: connObjEmail(connObj),
-				ConnData: connData, Body: body, Attempts: attemptCount(ctx),
-				IsStream: isStream, TranslateResponse: translateResponse, Endpoint: endpoint,
-			})
+			attemptErr := h.tryForwardWithConnection(params)
+			leastBusy.noteRelease(connObj.ID, attemptErr != nil)
+			// A pool is many egresses behind ONE connection, but this loop advances
+			// over connections. Without this walk a provider with one connection and
+			// a hundred proxies got exactly one attempt per request, and the turn
+			// failed while ninety-six egresses had never been tried.
+			//
+			// Each pass re-enters the forward, so the resolver's rotation hands back
+			// a different proxy and the refused one is skipped. The bound is the pool
+			// size: a hundred proxies is a hundred attempts, which is what the
+			// operator asked for by assigning a hundred.
+			return h.walkPoolOnFreeTierRefusalWithExcluded(params, connObj.ID, connObjName(connObj), connObjEmail(connObj), excludedPools, attemptErr)
 		}()
 		if forwardErr == nil {
 			RecordAttemptFromContext(ctx, connObj.ID, connObjName(connObj), provider, model, 200, nil, time.Since(attemptStart).Milliseconds())
@@ -326,7 +399,8 @@ func (h *ChatHandler) handleAccountFallback(
 		if errors.As(lastErr, &ue) {
 			h.recordModelCooldown(ctx, provider, model, connObj.ID, ue)
 		}
-		if errors.As(lastErr, &ue) && providers.RetryableStatusCodes[ue.StatusCode] {
+		modelScoped := errors.As(lastErr, &ue) && providers.RetryModelScopedError(ue.StatusCode, extractErrorText(ue.Body), provider)
+		if modelScoped || (errors.As(lastErr, &ue) && providers.RetryableStatusCodes[ue.StatusCode]) {
 			if handlerutil.IsProbeContext(ctx) {
 				excludeIDs = append(excludeIDs, connObj.ID)
 				continue
@@ -362,26 +436,28 @@ func (h *ChatHandler) handleAccountFallback(
 			// Extract error text from upstream body for classification
 			errorText := extractErrorText(ue.Body)
 			// Get current backoff level from this connection
-			currentBackoffLevel := h.Repo.GetConnectionBackoffLevel(connObj.ID)
+			currentBackoffLevel := h.Repo.GetConnectionBackoffLevel(ctx, connObj.ID)
 			// Classify error to get dynamic cooldown; provider-scoped rules
 			// key off the canonical provider the request routed to.
-			classification := providers.ClassifyErrorForProvider(ue.StatusCode, errorText, currentBackoffLevel, provider)
+			classification := providers.ClassifyErrorForProvider(ue.StatusCode, errorText, currentBackoffLevel, provider, ue.Body)
 			cooldownSec := retryableCooldownSec(ue.StatusCode, time.Duration(classification.CooldownMs)*time.Millisecond, ue, provider)
 			errMsg := errorText
 			if errMsg == "" {
 				errMsg = fmt.Sprintf("%d upstream error", ue.StatusCode)
 			}
 			lockKey := canonicalLockModel(provider, model)
-			h.Repo.LockConnectionModel(connObj.ID, lockKey, cooldownSec, classification.NewBackoffLevel)
+			_ = h.Repo.LockConnectionModel(ctx, connObj.ID, lockKey, cooldownSec, classification.NewBackoffLevel)
 			if lockKey != model {
-				_ = h.Repo.LockConnectionModel(connObj.ID, model, cooldownSec, classification.NewBackoffLevel)
+				_ = h.Repo.LockConnectionModel(ctx, connObj.ID, model, cooldownSec, classification.NewBackoffLevel)
 			}
 			// Account-scoped cooldown alongside the per-model locks, so the
 			// selector can skip this account before spending a request
 			// (upstream applyErrorState). Only lock if error is account-scoped,
-			// not model-scoped (e.g. 401 auth issues), so unrelated models stay available.
-			if isModelScopedError(ue.StatusCode, errorText, model, ue.Body) {
-				if recErr := h.Repo.RecordConnectionScopedError(connObj.ID, model, "chat", ue.StatusCode, errorText, classification.NewBackoffLevel); recErr != nil {
+			// not model-scoped (e.g. 401 auth issues, or a rule that said so
+			// itself such as an NVIDIA NIM degraded cluster), so unrelated
+			// models stay available.
+			if classification.ModelScoped || isModelScopedError(ue.StatusCode, errorText, model, ue.Body) {
+				if recErr := h.Repo.RecordConnectionScopedError(ctx, connObj.ID, model, "chat", ue.StatusCode, errorText, classification.NewBackoffLevel); recErr != nil {
 					log.Warn("fallback", "record connection error failed", "conn", connObj.ID, "error", recErr)
 				}
 			} else {
@@ -396,7 +472,7 @@ func (h *ChatHandler) handleAccountFallback(
 					}
 				}
 				until := time.Now().UTC().Add(time.Duration(cooldownSec) * time.Second)
-				if lockErr := h.Repo.LockConnectionRateLimit(connObj.ID, until, classification.NewBackoffLevel, ue.StatusCode, errorText); lockErr != nil {
+				if lockErr := h.Repo.LockConnectionRateLimit(ctx, connObj.ID, until, classification.NewBackoffLevel, ue.StatusCode, errorText); lockErr != nil {
 					log.Warn("fallback", "rate limit lock failed", "conn", connObj.ID, "error", lockErr)
 				}
 				h.getSessionAffinity().EvictConnection(connObj.ID)
@@ -679,6 +755,16 @@ func (h *ChatHandler) tryForwardWithConnection(f forwardRequestParams) error {
 	// when it failed, so the answer is final: no account rotation, no combo
 	// fallback, and no zero-content probe that would replay an empty answer.
 	customJSON := isCustomJSONConn(connData)
+	// Per-model admission for custom providers, here rather than only in
+	// handleAccountFallback: the combo dispatch paths (combo.go's OpenAI and
+	// Messages loops, combo_fusion.go's panel calls) reach the upstream through
+	// this one function, so a cap on a combo member is enforced on the combo
+	// path too — the member fails over to the next one instead of serving.
+	// A refusal carries Local=true, so failover moves on without cooling the
+	// credential — it was never exercised.
+	if err := h.admitPerModel(ctx, provider, model); err != nil {
+		return err
+	}
 	// Unified thinking normalisation, inbound half: capture the client's
 	// reasoning intent before any converter rewrites the body. model stays
 	// the requested id for logs/usage; wireModel is suffix-free.
@@ -785,11 +871,19 @@ func (h *ChatHandler) tryForwardWithConnection(f forwardRequestParams) error {
 	// beta query, the OAuth cloaking and the beta-flag merge below.
 	upstreamClaude := isAnthropic || servesClaudeMessages(provider, providerCfg)
 	compressStart := time.Now()
-	pipedBody, origTokens, savedTokens, savedPct := h.applyTokenSavers(ctx, body, claudeNative)
+	pipedBody, origTokens, savedTokens, savedPct := h.applyTokenSavers(ctx, body, claudeNative, provider, model)
 	compressDurMs := int(time.Since(compressStart).Milliseconds())
 	if compressDurMs <= 0 {
 		compressDurMs = 1
 	}
+	// The mirror of the conversion below. A /v1/messages combo converts the
+	// client's body once, for its FIRST member: when that member speaks Claude
+	// the body is still Messages-shaped by the time a later member that does not
+	// (cx/gpt-6.x, deepseek, …) is tried. Handing tool_use/tool_result blocks to
+	// such an upstream loses them — buildResponsesBody keeps only blocks carrying
+	// a "text" key — so the model never saw the output of its own tool call and
+	// re-issued the same command forever.
+	pipedBody = claudeBodyForNonClaudeUpstream(pipedBody, claudeNative, provider, model)
 	var claudeToolMap map[string]string
 	if upstreamClaude {
 		if !claudeNative || bodySpeaksOpenAIChat(pipedBody) {
@@ -922,7 +1016,7 @@ func (h *ChatHandler) tryForwardWithConnection(f forwardRequestParams) error {
 	}
 
 	// Fit tool names exceeding MaxToolNameLength (64 chars) to prevent upstream HTTP 400.
-	fittedBody, fittedToolMap := translator.FitToolNames(pipedBody)
+	fittedBody, fittedToolMap := translator.FitToolNamesForProvider(pipedBody, provider)
 	if len(fittedToolMap) > 0 {
 		log.Debug("fallback", "fitted long tool names", "provider", provider, "model", model, "count", len(fittedToolMap))
 		pipedBody = fittedBody
@@ -986,7 +1080,7 @@ func (h *ChatHandler) tryForwardWithConnection(f forwardRequestParams) error {
 		pipedBody = thinking.ApplyJSON(pipedBody, target, provider, wireModel, thinkingIntent)
 		if target == "openai" && !providerCfg.IsGeminiNative() {
 			filtered, filterErr := translator.FilterToOpenAIFormatJSON(pipedBody, translator.FilterOptions{
-				PreserveCacheControl:    providers.PreservesCacheControl(provider),
+				PreserveCacheControl:    translator.PreservesClaudeCacheControl(provider, wireModel),
 				StrictReasoningRemoving: providers.StrictReasoningRemoving(provider),
 				FlattenContent:          provider == "cloudflare-ai",
 			})
@@ -1031,6 +1125,9 @@ func (h *ChatHandler) tryForwardWithConnection(f forwardRequestParams) error {
 	// neither field, so the normalizer is a no-op there.
 	if !claudeNative && !upstreamClaude && !executor.UpstreamSpeaksResponses(provider, wireModel, providerCfg) {
 		pipedBody = normalizeChatTokenFields(pipedBody)
+		// Operator-declared extraBody for an OpenRouter custom model: merged
+		// after every rewrite above so none of them can drop it.
+		pipedBody = h.applyCustomExtraBody(pipedBody, provider, wireModel)
 	}
 
 	// Strict pattern validation: strip regex lookarounds and malformed patterns
@@ -1185,6 +1282,31 @@ func (h *ChatHandler) tryForwardWithConnection(f forwardRequestParams) error {
 		})
 	}
 
+	// Per-model admission control. The provider breaker above answers "is this
+	// provider healthy at all?", which is the wrong question when one model in
+	// a healthy provider starts failing deterministically: opening the provider
+	// parks every sibling with it. This gate is scoped to the pair, so a bad
+	// model sits out its cooldown while the rest of the provider keeps serving.
+	//
+	// Placed here, after the connection and the body are resolved and before
+	// the dispatch writes a single byte: a model that is out of rotation must
+	// not queue behind the concurrency slot above, and must not leave a partial
+	// response behind for the caller to retry. The refusal is an upstream error
+	// the same shape a failing model would have produced, so the caller's
+	// fallover, locking and usage-accounting paths all handle it unchanged.
+	//
+	// A probe (POST /api/models/test) is exempt: it exists to report what the
+	// model actually does right now, and answering "cooling down" would tell the
+	// operator about the breaker instead of the model they asked to test.
+	if !handlerutil.IsProbeContext(ctx) && !modelBreakerAllowed(provider, model) {
+		retryAfter, _ := modelBreakerRetryAfter(provider, model)
+		fwdErr = modelBreakerUnavailable(retryAfter)
+		log.Warn("fallback", "model breaker refused", append([]any{
+			"provider", provider, "model", model, "conn", connectionID, "retryAfter", retryAfter.String(),
+		}, h.connIdentityKVOr(f, connectionID)...)...)
+		return fwdErr
+	}
+
 	// Inject served route response headers (x-9router-provider, x-9router-model, etc.)
 	// before any executor or forwarding function writes headers to w.
 	injectRouteHeaders(w, provider, model, f.ComboName, f.Attempts)
@@ -1240,10 +1362,13 @@ func (h *ChatHandler) tryForwardWithConnection(f forwardRequestParams) error {
 		if h.Repo != nil {
 			execReq.Leases = h.Repo
 		}
+		if provider == "autoclaw" && h.Repo != nil {
+			execReq.PersistCredentials = h.persistAutoclawCredentials
+		}
 		fwdErr = exec(w, execReq)
 		execReq.Release()
 	} else if providerCfg.IsGeminiNative() {
-		fwdErr = h.forwardGeminiNativeRequest(ctx, w, provider, providerCfg, apiKey, connectionID, pipedBody, isStream, translateResponse, metrics, httpClient)
+		fwdErr = h.forwardGeminiNativeRequest(ctx, w, provider, providerCfg, apiKey, connectionID, pipedBody, isStream, translateResponse, metrics, httpClient, start)
 	} else {
 		fwdErr = h.forwardRequest(ctx, w, providerCfg, apiKey, pipedBody, isStream, translateResponse, metrics, httpClient, provider, upstreamClaude, claudeNative)
 	}
@@ -1259,8 +1384,10 @@ func (h *ChatHandler) tryForwardWithConnection(f forwardRequestParams) error {
 	// single-use token on the same request would only log the rejection again
 	// and re-park. The 401 stands and the account loop below moves on.
 	// A custom JSON business endpoint has no OAuth token to refresh, so it is
-	// excluded from the reactive 401 refresh as well.
-	if errors.As(fwdErr, &ue) && ue.StatusCode == http.StatusUnauthorized && connectionID != "" && !customJSON && !connectionParkedForReauth(h, connectionID) {
+	// excluded from the reactive refresh as well. credentialRejected widens the
+	// trigger from a bare 401 to a 403 whose body names the token, which is how
+	// Kiro reports an expired access token.
+	if errors.As(fwdErr, &ue) && credentialRejected(ue) && connectionID != "" && !customJSON && !connectionParkedForReauth(h, connectionID) {
 		refreshedKey, _, rErr := h.forceRefreshOAuthToken(connectionID)
 		if rErr == nil && refreshedKey != "" && refreshedKey != apiKey {
 			log.Info("fallback", "reactive 401 token refresh success, retrying request", "conn", connectionID)
@@ -1314,7 +1441,7 @@ func (h *ChatHandler) tryForwardWithConnection(f forwardRequestParams) error {
 				fwdErr = exec(w, retryReq)
 				retryReq.Release()
 			} else if providerCfg.IsGeminiNative() {
-				fwdErr = h.forwardGeminiNativeRequest(ctx, w, provider, providerCfg, apiKey, connectionID, pipedBody, isStream, translateResponse, metrics, httpClient)
+				fwdErr = h.forwardGeminiNativeRequest(ctx, w, provider, providerCfg, apiKey, connectionID, pipedBody, isStream, translateResponse, metrics, httpClient, start)
 			} else {
 				fwdErr = h.forwardRequest(ctx, w, providerCfg, apiKey, pipedBody, isStream, translateResponse, metrics, httpClient, provider, upstreamClaude, claudeNative)
 			}
@@ -1384,16 +1511,16 @@ func (h *ChatHandler) tryForwardWithConnection(f forwardRequestParams) error {
 		}
 		// Clear any existing model lock on success (matching Next.js clearAccountError).
 		lockKey := canonicalLockModel(provider, model)
-		if unlockErr := h.Repo.UnlockConnectionModel(connectionID, lockKey); unlockErr != nil {
+		if unlockErr := h.Repo.UnlockConnectionModel(ctx, connectionID, lockKey); unlockErr != nil {
 			log.Warn("fallback", "unlock failed", "provider", provider, "model", lockKey, "error", unlockErr)
 		}
 		if lockKey != model {
-			_ = h.Repo.UnlockConnectionModel(connectionID, model)
+			_ = h.Repo.UnlockConnectionModel(ctx, connectionID, model)
 		}
 		// A served request also clears the account-scoped cooldown, so an
 		// account that recovered is not kept out of rotation until the
 		// cooldown expires on its own.
-		if clearErr := h.Repo.ClearConnectionRateLimit(connectionID); clearErr != nil {
+		if clearErr := h.Repo.ClearConnectionRateLimit(ctx, connectionID); clearErr != nil {
 			log.Warn("fallback", "rate limit clear failed", "conn", connectionID, "error", clearErr)
 		}
 		// A served request proves the account is usable again, so drop the
@@ -1410,6 +1537,11 @@ func (h *ChatHandler) tryForwardWithConnection(f forwardRequestParams) error {
 		// A served request proves the model is alive, so a badge recorded by
 		// an earlier 410 must not outlive it (#179).
 		h.clearModelDeprecation(provider, model)
+		// The same verdict for the per-model breaker: the model answered, so
+		// its failure count and any cooldown escalation start over. Without
+		// this a model that recovered on its own would still pay for the
+		// outage it already served through.
+		modelBreakerSuccess(provider, model)
 		if usage == nil {
 			usage = &translator.OpenAIUsage{}
 		}
@@ -1534,6 +1666,19 @@ func (h *ChatHandler) tryForwardWithConnection(f forwardRequestParams) error {
 	if !errors.As(fwdErr, &zc) {
 		observ.IncUpstreamError(provider, model, statusCode)
 	}
+	// The per-model verdict on the same failure. Only a model-scoped class is
+	// charged (modelBreakerFailure drops the rest), so a provider-scoped 5xx or
+	// a transport error stays with the provider breaker above and a 429 stays
+	// with the account-rotation layer — charging any of them here would park
+	// every model of a briefly-down provider, which is the failure this layer
+	// exists to prevent.
+	//
+	// A transport failure carries no status; it is charged as 503, which is the
+	// same verdict the provider breaker in forward.go gives it, and its scope
+	// is provider, so the classification drops it before anything is counted.
+	if errors.As(fwdErr, &ue) && !ue.Local && !isClientCanceled(ctx, fwdErr) {
+		modelBreakerFailure(provider, model, ue.StatusCode, ue.Body)
+	}
 	// A client that hung up is not an upstream failure. Returning the raw error
 	// here made every abort surface as a bare 502 at the write sites in chat.go:
 	// the caller saw "upstream error: context canceled" and the request log
@@ -1542,7 +1687,25 @@ func (h *ChatHandler) tryForwardWithConnection(f forwardRequestParams) error {
 	if isClientCanceled(ctx, fwdErr) {
 		return &upstreamError{StatusCode: StatusClientClosedRequest, Body: []byte(clientClosedBody)}
 	}
+	// The gateway's own end-to-end bound expiring is a gateway timeout, not a
+	// lost upstream socket: the client needs to know the request was cut by
+	// policy rather than by a broken connection, because only one of those is
+	// worth retrying unchanged.
+	//
+	// Local is set for the same reason a full local queue sets it: the account
+	// was never exercised, the gateway simply stopped waiting. Without it the
+	// 504 would fall into the gateway-fault branch of recordModelCooldown and
+	// park a healthy connection for a delay the operator configured.
+	if isRequestDeadline(ctx) && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return &upstreamError{StatusCode: http.StatusGatewayTimeout, Body: requestDeadlineBody(), Local: true}
+	}
 	return fwdErr
+}
+
+// requestDeadlineBody is the JSON body that travels with a 504 caused by the
+// gateway's end-to-end request bound.
+func requestDeadlineBody() []byte {
+	return []byte(`{"error":{"message":"request exceeded the gateway's total request timeout","type":"server_error","code":"gateway_timeout"}}`)
 }
 
 // isClientCanceled reports whether the client that asked for this response
@@ -1562,10 +1725,12 @@ func isClientCanceled(ctx context.Context, err error) bool {
 	return false
 }
 
-// applyTokenSavers runs RTK compression and prompt injection on the request body.
-// claudeNative indicates the body is in Claude Messages format (endpoint
-// /v1/messages): system prompts must go to the top-level "system" field —
-// a role:"system" message is rejected by the Anthropic API.
+// applyTokenSavers runs RTK compression, cross-turn dedup, context
+// compaction and prompt injection on the request body. claudeNative indicates
+// the body is in Claude Messages format (endpoint /v1/messages): system
+// prompts must go to the top-level "system" field — a role:"system" message
+// is rejected by the Anthropic API. provider/model name the upstream that
+// will serve the request, which is what sizes the compaction budget.
 // false from compress/inject means nothing changed (or unparseable) — keep original, not a failure.
 // recordPersonaInjection books a persona prompt injection into the running
 // token totals.
@@ -1604,7 +1769,7 @@ func (h *ChatHandler) claudeCacheTTL() string {
 	return h.TokenSaver.ClaudeCacheTTL()
 }
 
-func (h *ChatHandler) applyTokenSavers(ctx context.Context, body []byte, claudeNative bool) ([]byte, int, int, int) {
+func (h *ChatHandler) applyTokenSavers(ctx context.Context, body []byte, claudeNative bool, provider, model string) ([]byte, int, int, int) {
 	// X-9Router-Token-Saver: off|0|false|bypass opts the whole request out of
 	// every token saver — RTK, Caveman, Ponytail, ADHD, Headroom, system prompt
 	// prefix/suffix — and the body is forwarded untouched with 0 tokens saved.
@@ -1624,6 +1789,12 @@ func (h *ChatHandler) applyTokenSavers(ctx context.Context, body []byte, claudeN
 	}
 	out := body
 	var origTokens, savedTokens, savedPct int
+	if h.TokenSaver.ReaAllowEnabled() {
+		format := detectReaFormat(out, claudeNative)
+		if next, did := tokensaver.ApplyReaAllow(out, format); did {
+			out = next
+		}
+	}
 	if h.TokenSaver.RTKEnabled() {
 		rtkCfg := h.TokenSaver.RTKConfig()
 		if next, did := tokensaver.CompressMessagesWithConfig(out, rtkCfg); did {
@@ -1644,8 +1815,73 @@ func (h *ChatHandler) applyTokenSavers(ctx context.Context, body []byte, claudeN
 			out = next
 		}
 	}
+	if h.TokenSaver.DedupEnabled() {
+		if next, did := tokensaver.DedupToolOutputs(out); did {
+			nextOrig := len(out) / 4
+			nextCompressed := len(next) / 4
+			nextSaved := nextOrig - nextCompressed
+			if nextSaved > 0 {
+				// Dedup runs after RTK, so its saving stacks on the one
+				// already measured — cumulative, matching what the provider
+				// is about to be billed for (the headroom block below does
+				// the same).
+				if nextOrig > origTokens {
+					origTokens = nextOrig
+				}
+				savedTokens += nextSaved
+				if origTokens > 0 {
+					savedPct = (savedTokens * 100) / origTokens
+				}
+				log.Info(
+					"token_saver", "dedup folded repeated tool output",
+					"orig_est", nextOrig,
+					"compressed_est", nextCompressed,
+					"saved_est", nextSaved,
+					"total_saved_est", savedTokens,
+					"saved_pct", fmt.Sprintf("%d%%", savedPct),
+				)
+			}
+			out = next
+		}
+	}
 	if h.TokenSaver.CavemanInputMode() {
 		if next, did := tokensaver.CompressInputMessages(out, h.TokenSaver.CavemanPreserveKeywords()); did {
+			out = next
+		}
+	}
+	// Context compaction ages the conversation: once the request outgrows the
+	// serving model's budget, tool outputs behind the protected head and tail
+	// fold into head/tail stubs. It runs after RTK and dedup, so what it
+	// stubs is the already-folded output, and before the persona prompts,
+	// which only append. An unknown window resolves to no budget and the pass
+	// is a no-op, so a model the catalogue does not size is never compacted.
+	if h.TokenSaver.CompactEnabled() {
+		window, _ := modelContextLimits(provider, model)
+		if next, res := tokensaver.CompactContextByBudget(out, tokensaver.CompactContextOptions{ModelContextWindow: window}); res.Compacted {
+			nextOrig := res.EstimatedBefore
+			nextSaved := nextOrig - res.EstimatedAfter
+			if nextSaved > 0 {
+				// Same cumulative accounting as RTK, dedup and headroom:
+				// the totals describe the body the provider is about to be
+				// billed for, not one stage's slice of it.
+				if nextOrig > origTokens {
+					origTokens = nextOrig
+				}
+				savedTokens += nextSaved
+				if origTokens > 0 {
+					savedPct = (savedTokens * 100) / origTokens
+				}
+				log.Info(
+					"token_saver", "compact aged old tool output",
+					"context_window", window,
+					"est_before", nextOrig,
+					"est_after", res.EstimatedAfter,
+					"outputs_stubbed", res.CompactedOutputs,
+					"saved_est", nextSaved,
+					"total_saved_est", savedTokens,
+					"saved_pct", fmt.Sprintf("%d%%", savedPct),
+				)
+			}
 			out = next
 		}
 	}
@@ -1835,12 +2071,14 @@ func extractErrorText(body []byte) string {
 	var parsed struct {
 		Error struct {
 			Message string `json:"message"`
+			Code    any    `json:"code"`
 			Status  string `json:"status"`
 			Details []struct {
 				Reason string `json:"reason"`
 			} `json:"details"`
 		} `json:"error"`
 		Message string `json:"message"`
+		Code    any    `json:"code"`
 	}
 	if err := json.Unmarshal(body, &parsed); err == nil {
 		var parts []string
@@ -1856,6 +2094,12 @@ func extractErrorText(body []byte) string {
 			if d.Reason != "" {
 				parts = append(parts, d.Reason)
 			}
+		}
+		// The structured code is part of what the classifier reads: a 400 is
+		// only a spent balance when the upstream's own code says so, and that
+		// code rides in error.code, not in the prose (providers.ClassifyError).
+		if code := creditErrorCodeString(parsed.Error.Code, parsed.Code); code != "" {
+			parts = append(parts, code)
 		}
 		if len(parts) > 0 {
 			return strings.Join(parts, " ")
@@ -1874,6 +2118,21 @@ func extractErrorText(body []byte) string {
 			}
 		}
 		return "upstream returned HTML error page"
+	}
+	return ""
+}
+
+// creditErrorCodeString renders a structured error code for the classifier. A
+// numeric code says nothing about billing and a non-string is not a code, so
+// both yield "". error.code wins over the top-level code, the same precedence
+// providers.BodyErrorCode uses.
+func creditErrorCodeString(codes ...any) string {
+	for _, v := range codes {
+		if s, ok := v.(string); ok {
+			if s = strings.TrimSpace(s); s != "" {
+				return s
+			}
+		}
 	}
 	return ""
 }
@@ -2228,6 +2487,40 @@ func sanitizeOutboundToolSchemas(body []byte, provider string) []byte {
 	return body
 }
 
+// credentialRejected reports a refusal of the credential itself — the only
+// class a forced OAuth refresh can answer.
+//
+// A 401 always is one. A 403 is not: an unentitled, geo-blocked or quota-refused
+// account is refused the same way, and spending the single-use refresh token on
+// that would park an otherwise healthy account. So a 403 counts only when its
+// body names the token. Kiro answers a dead OAuth access token with
+//
+//	403 {"message":"The bearer token included in the request is invalid."}
+//
+// instead of 401, which is why the reactive refresh never fired for it and the
+// account stayed unusable — 403 on every turn — until someone logged in again
+// by hand.
+func credentialRejected(ue *upstreamError) bool {
+	if ue == nil {
+		return false
+	}
+	switch ue.StatusCode {
+	case http.StatusUnauthorized:
+		return true
+	case http.StatusForbidden:
+		body := strings.ToLower(string(ue.Body))
+		for _, marker := range []string{
+			"bearer token", "access token", "token is invalid", "invalid token",
+			"token has expired", "token expired", "expired token",
+		} {
+			if strings.Contains(body, marker) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // bodySpeaksOpenAIChat reports whether this request body is in Chat
 // Completions shape rather than the Claude Messages shape a /v1/messages
 // client sends. A combo converts a client's body once, for its first member,
@@ -2268,4 +2561,155 @@ func bodySpeaksOpenAIChat(body []byte) bool {
 		}
 	}
 	return false
+}
+
+// claudeBodyForNonClaudeUpstream converts a Messages-shaped body to Chat
+// Completions for an upstream that does not answer Messages itself.
+//
+// It exists because a combo fixes the body's wire format at its FIRST member:
+// a combo whose first seat is Anthropic leaves a /v1/messages client's body in
+// Messages shape for every seat behind it. The conversions at the upstreamClaude
+// branch below only repair the other direction (OpenAI body → Claude upstream),
+// so a Claude body used to reach a Responses upstream — the call sites in
+// buildResponsesBody keep only content blocks carrying a "text" key, which drops
+// every tool_use and tool_result. The model then never saw its tool output and
+// re-issued the same command indefinitely. Reported against combos whose
+// Anthropic seat is rate-limited, so the turn lands on cx/gpt-6.x every time.
+//
+// upstreamSpeaksClaude is the candidate's own lane decision (claudeNative in
+// tryForwardWithConnection): a provider that serves the Messages endpoint —
+// minimax-code, opencode-zen's Claude lane — must keep receiving Messages, so
+// only the providers that do not are converted here.
+func claudeBodyForNonClaudeUpstream(body []byte, upstreamSpeaksClaude bool, provider, model string) []byte {
+	// A body that already speaks Chat is never converted, whatever blocks its
+	// user content happens to carry: converting it again would rebuild the
+	// conversation from fields Chat does not use and drop the system turn it
+	// keeps inside messages. The two probes are exclusive by construction.
+	if upstreamSpeaksClaude || bodySpeaksOpenAIChat(body) || !bodySpeaksClaudeMessages(body) {
+		return body
+	}
+	var src map[string]any
+	if err := json.Unmarshal(body, &src); err != nil {
+		return body
+	}
+	converted, err := translator.TranslateClaudeToOpenAI(body, provider, model)
+	if err != nil || len(converted) == 0 {
+		return body
+	}
+	// The converter writes its own "stream": false. Carrying the client's flag
+	// over keeps a streamed combo turn streamed instead of handing the client a
+	// buffered answer it reads as a dead connection.
+	stream, hadStream := src["stream"]
+	if !hadStream {
+		return converted
+	}
+	var dst map[string]any
+	if err := json.Unmarshal(converted, &dst); err != nil {
+		return converted
+	}
+	dst["stream"] = stream
+	out, err := json.Marshal(dst)
+	if err != nil {
+		return converted
+	}
+	return out
+}
+
+// bodySpeaksClaudeMessages reports whether body is an Anthropic Messages
+// request rather than Chat Completions.
+//
+// It keys on what only Messages carries: a top-level `system` (Chat puts the
+// system turn inside messages), tools declared with `input_schema` (Chat uses
+// `function.parameters`), and the block types Chat has no spelling for. A plain
+// text-only Messages body with neither system nor tools is left alone on
+// purpose — it is wire-compatible either way, and guessing wrong would hand
+// TranslateClaudeToOpenAI a body it must not touch.
+func bodySpeaksClaudeMessages(body []byte) bool {
+	var req map[string]any
+	if err := json.Unmarshal(body, &req); err != nil {
+		return false
+	}
+	if _, ok := req["system"]; ok {
+		return true
+	}
+	if tools, ok := req["tools"].([]any); ok {
+		for _, tRaw := range tools {
+			tool, ok := tRaw.(map[string]any)
+			if !ok {
+				continue
+			}
+			if _, has := tool["input_schema"]; has {
+				return true
+			}
+		}
+	}
+	if msgs, ok := req["messages"].([]any); ok {
+		for _, mRaw := range msgs {
+			msg, ok := mRaw.(map[string]any)
+			if !ok {
+				continue
+			}
+			role, _ := msg["role"].(string)
+			blocks, ok := msg["content"].([]any)
+			if !ok {
+				continue
+			}
+			for _, bRaw := range blocks {
+				block, ok := bRaw.(map[string]any)
+				if !ok {
+					continue
+				}
+				// Paired with the role the Messages API requires, so content a
+				// Chat request happens to shape this way cannot steer the
+				// conversion: a tool_use belongs to an assistant turn and a
+				// tool_result to a user turn.
+				switch block["type"] {
+				case "tool_use", "thinking", "redacted_thinking", "server_tool_use":
+					if role == "assistant" {
+						return true
+					}
+				case "tool_result", "web_search_tool_result", "document":
+					if role == "user" {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
+func detectReaFormat(body []byte, claudeNative bool) string {
+	if claudeNative {
+		return "claude"
+	}
+	var m map[string]any
+	if err := json.Unmarshal(body, &m); err != nil {
+		return "openai"
+	}
+	if _, ok := m["conversationState"]; ok {
+		return "kiro"
+	}
+	if _, ok := m["systemInstruction"]; ok {
+		return "gemini"
+	}
+	if _, ok := m["system_instruction"]; ok {
+		return "gemini"
+	}
+	if _, ok := m["instructions"]; ok {
+		if _, ok := m["input"]; ok {
+			return "openai-responses"
+		}
+	}
+	if _, ok := m["input"]; ok {
+		// responses if input is array of items
+		if arr, ok := m["input"].([]any); ok && len(arr) > 0 {
+			if it, ok := arr[0].(map[string]any); ok {
+				if _, ok := it["type"]; ok {
+					return "openai-responses"
+				}
+			}
+		}
+	}
+	return "openai"
 }

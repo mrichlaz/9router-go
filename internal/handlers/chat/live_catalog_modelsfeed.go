@@ -97,7 +97,10 @@ func (h *ChatHandler) fetchModelsFeedLiveCatalog(ctx context.Context, conn *mode
 	if resp.StatusCode != http.StatusOK {
 		return nil
 	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	// A gateway-shaped feed carries both data and models arrays; the measured
+	// response is ~4.6 MB decoded, so the old 4 MiB cap truncated it and made
+	// parsing fail after the entire upstream latency had been paid.
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
 	if err != nil {
 		return nil
 	}
@@ -132,6 +135,13 @@ func parseModelsFeedLiveModels(body []byte) []LiveModel {
 		}
 		seen[id] = true
 
+		var completionChat *bool
+		if caps, ok := entry["capabilities"].(map[string]any); ok {
+			if chatCapable, ok := caps["completion_chat"].(bool); ok {
+				completionChat = &chatCapable
+			}
+		}
+
 		ctxLen := firstPositiveInt(entry, "context_length", "contextLength", "context_window", "contextWindow")
 		maxOut := firstPositiveInt(entry, "max_completion_tokens", "max_output_tokens", "maxOutputTokens", "maxOutput")
 		if top, ok := entry["top_provider"].(map[string]any); ok {
@@ -158,6 +168,7 @@ func parseModelsFeedLiveModels(body []byte) []LiveModel {
 			Name:                firstNonEmptyString(entry, "name"),
 			ContextLength:       ctxLen,
 			MaxOutput:           maxOut,
+			CompletionChat:      completionChat,
 			LimitsAuthoritative: ctxLen > 0 || maxOut > 0,
 		})
 	}

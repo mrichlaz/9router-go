@@ -1,6 +1,7 @@
 export type ActiveTab =
   | 'login'
   | 'endpoint'
+  | 'playground'
   | 'connections'
   | 'combos'
   | 'analytics'
@@ -20,6 +21,7 @@ export type ActiveTab =
   | 'media-systemone'
   | 'media-web'
   | 'proxy-pools'
+  | 'model-breakers'
   | 'skills'
   | 'console-log'
   | 'terminal'
@@ -32,6 +34,7 @@ export type ActiveTab =
 export const TAB_ROUTES: Record<ActiveTab, string> = {
   login: '/login',
   endpoint: '/dashboard/endpoint',
+  playground: '/dashboard/playground',
   connections: '/dashboard/providers',
   combos: '/dashboard/combos',
   analytics: '/dashboard/usage',
@@ -48,6 +51,7 @@ export const TAB_ROUTES: Record<ActiveTab, string> = {
   'media-systemone': '/dashboard/media-providers/systemone',
   'media-web': '/dashboard/media-providers/web',
   'proxy-pools': '/dashboard/proxy-pools',
+  'model-breakers': '/dashboard/model-breakers',
   skills: '/dashboard/skills',
   'console-log': '/dashboard/console-log',
   terminal: '/dashboard/console-log',
@@ -67,6 +71,8 @@ const ROUTE_TO_TAB: Record<string, ActiveTab> = {
   '/': 'endpoint',
   '/dashboard': 'endpoint',
   '/dashboard/endpoint': 'endpoint',
+  '/dashboard/playground': 'playground',
+  '/playground': 'playground',
   '/endpoint': 'endpoint',
 
   // connections / providers
@@ -147,6 +153,10 @@ const ROUTE_TO_TAB: Record<string, ActiveTab> = {
   // proxy pools
   '/dashboard/proxy-pools': 'proxy-pools',
   '/proxy-pools': 'proxy-pools',
+
+  // per-model circuit breakers (distinct from the provider breaker)
+  '/dashboard/model-breakers': 'model-breakers',
+  '/model-breakers': 'model-breakers',
 
   // skills
   '/dashboard/skills': 'skills',

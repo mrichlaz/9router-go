@@ -151,15 +151,28 @@ func (h *DashboardHandler) HandleAuthStatus(w http.ResponseWriter, r *http.Reque
 		"samlConfigured": samlConfigured(raw),
 		"samlLoginLabel": loginLabel(raw, "samlLoginLabel", "Sign in with SAML SSO"),
 		"hasPassword":    hasStoredPassword(raw),
-		"displayName":    displayName,
-		"loginMethod":    loginMethod,
-		"authenticated":  claims != nil,
-		"oidcName":       oidcName,
-		"oidcEmail":      oidcEmail,
-		"oidcLogin":      oidcLogin,
-		"samlName":       samlName,
-		"samlEmail":      samlEmail,
-		"samlLogin":      samlLogin,
+		"requestIsLocal": nodeRequestIsLocal(r),
+		// INITIAL_PASSWORD is a configured password path: when it is set, the
+		// operator already chose how the first login authenticates, so the
+		// first-run setup wizard must not replace the login form.
+		"initialPasswordSet": config.LoadConfig().InitialPassword != "",
+		"displayName":        displayName,
+		"loginMethod":        loginMethod,
+		"authenticated":      claims != nil,
+		"oidcName":           oidcName,
+		"oidcEmail":          oidcEmail,
+		"oidcLogin":          oidcLogin,
+		"samlName":           samlName,
+		"samlEmail":          samlEmail,
+		"samlLogin":          samlLogin,
+		// White-label branding: the login screen reads these the same way the
+		// sidebar reads the settings row, so an operator's name, tagline and
+		// login logo appear before authentication too. Empty values are sent as
+		// empty strings rather than omitted, so the client can use "|| default"
+		// without a separate "is the key present" check.
+		"appName":    stringOr(raw, appNameSettingKey, ""),
+		"appTagline": stringOr(raw, appTaglineSettingKey, ""),
+		"loginLogo":  stringOr(raw, loginLogoSettingKey, ""),
 	})
 }
 

@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"9router/proxy/internal/auth"
 	"9router/proxy/internal/clientconfig"
 	"9router/proxy/internal/constants"
 	"9router/proxy/internal/db"
@@ -121,6 +122,8 @@ func SetupRoutes(r interface {
 
 	// Media, Audio, Video & Web Tools Domain
 	r.Post("/embeddings", mediaH.HandleEmbeddings)
+	r.Post("/multimodal-embeddings", mediaH.HandleEmbeddings)
+	r.Post("/v1/multimodal-embeddings", mediaH.HandleEmbeddings)
 	r.Post("/rerank", mediaH.HandleRerank)
 	// /v1/responses needs model resolution, combos, account fallback and usage
 	// logging, none of which the media passthrough has, so it lives with the
@@ -139,6 +142,8 @@ func SetupRoutes(r interface {
 	r.Get("/api/media-providers/tts/deepgram/voices", mediaH.HandleAudioVoices)
 	r.Get("/api/media-providers/tts/elevenlabs/voices", mediaH.HandleAudioVoices)
 	r.Post("/audio/transcriptions", mediaH.HandleAudioTranscriptions)
+	r.Post("/audio/translations", mediaH.HandleAudioTranslations)
+	r.Post("/v1/audio/translations", mediaH.HandleAudioTranslations)
 	r.Post("/audio/sound-generation", mediaH.HandleAudioSoundGeneration)
 	r.Post("/v1/audio/sound-generation", mediaH.HandleAudioSoundGeneration)
 	r.Post("/videos/generations", mediaH.HandleVideoGenerations)
@@ -236,6 +241,9 @@ func SetupRoutes(r interface {
 // browser session, a valid API key or the local CLI token through when login is
 // enabled (upstream dashboardGuard).
 func SetupDashboardRoutes(r chi.Router, repo *db.Repo, chatH *chat.ChatHandler) {
+	// Install the session revocation epoch before any token is issued: a token
+	// minted against a stale epoch would be refused on its very next request.
+	auth.LoadSessionEpoch(repo)
 	var ts *TokenSaverConfig
 	if chatH != nil {
 		ts = chatH.TokenSaver
@@ -250,6 +258,10 @@ func SetupDashboardRoutes(r chi.Router, repo *db.Repo, chatH *chat.ChatHandler) 
 		// Same instance as the resilience panel reads: the data plane owns the
 		// layer it consults on every request.
 		dashH.Resilience = chatH.Resilience
+		// The playground forwards its synthetic request to the engine's own
+		// handler (dashboard/playground.go), so the turn takes the same
+		// dispatch path as public traffic.
+		dashH.ChatH = chatH
 	}
 	ssoH := sso.NewHandler(repo)
 
@@ -287,6 +299,12 @@ func SetupDashboardRoutes(r chi.Router, repo *db.Repo, chatH *chat.ChatHandler) 
 	r.Get("/api/usage/request-details", HandleRequestDetails(repo))
 	r.Get("/api/usage/export", HandleUsageExport(repo))
 	r.Get("/api/usage/request-details/{id}", HandleRequestDetail(repo))
+	// MiniMax Code daily check-in state and the manual "Check in now" action.
+	// Registered here (the real server's dashboard group, under
+	// RequireDashboardAuth) as well as in dashboard.RegisterRoutes (tests-only):
+	// a route added to that table alone 404s on a production boot.
+	r.Get("/api/minimax/checkins", dashH.HandleGetMiniMaxCheckins)
+	r.Post("/api/minimax/checkins/{connectionId}", dashH.HandleMiniMaxCheckinNow)
 	r.Get("/api/usage/providers", dashH.HandleGetUsageProviders)
 	// Usage per client API key. Registered before the {connectionId} route:
 	// chi matches in order, so a route added after it would be read as a
@@ -323,6 +341,15 @@ func SetupDashboardRoutes(r chi.Router, repo *db.Repo, chatH *chat.ChatHandler) 
 	// Compression Analytics
 	r.Get("/api/analytics/compression", dashH.HandleGetCompressionAnalytics)
 
+	// Per-model circuit breaker (one provider/model pair, distinct from the
+	// provider breaker). Registered here and in dashboard.RegisterRoutes (a
+	// tests-only table); a route added there alone 404s on the real server.
+	// The bulk reset comes first: chi matches in order, so a route registered
+	// after the parameterised one is read as a model named "reset".
+	r.Get("/api/model-breakers", dashH.HandleGetModelBreakers)
+	r.Post("/api/model-breakers/reset", dashH.HandleResetAllModelBreakers)
+	r.Post("/api/model-breakers/{provider}/{model}/reset", dashH.HandleResetModelBreaker)
+
 	// Jailbreak: agent prompt presets + per-model binding. Registered here and in
 	// dashboard.RegisterRoutes (a tests-only table); a route added there alone
 	// 404s on the real server — the same trap as the per-node limits pair.
@@ -335,6 +362,9 @@ func SetupDashboardRoutes(r chi.Router, repo *db.Repo, chatH *chat.ChatHandler) 
 	r.Get("/api/jailbreak/models", dashH.HandleListJailbreakModels)
 	r.Get("/api/jailbreak/models/catalog", dashH.HandleJailbreakModelCatalog)
 	r.Put("/api/jailbreak/models", dashH.HandleSetJailbreakModel)
+	r.Put("/api/jailbreak/keys/model", dashH.HandleSetJailbreakKeyModel)
+	r.Delete("/api/jailbreak/keys/model", dashH.HandleDeleteJailbreakKeyModel)
+	r.Get("/api/jailbreak/keys/bindings", dashH.HandleListJailbreakKeyBindings)
 	r.Delete("/api/jailbreak/models", dashH.HandleDeleteJailbreakModel)
 	r.Get("/api/jailbreak/excludes", dashH.HandleGetJailbreakExcludes)
 	r.Put("/api/jailbreak/excludes", dashH.HandlePutJailbreakExcludes)
@@ -344,8 +374,22 @@ func SetupDashboardRoutes(r chi.Router, repo *db.Repo, chatH *chat.ChatHandler) 
 	r.Post("/api/jailbreak/preview", dashH.HandlePreviewJailbreak)
 	r.Put("/api/jailbreak/presets/order", dashH.HandleReorderJailbreakPresets)
 	r.Post("/api/jailbreak/presets/upload", dashH.HandleUploadJailbreakPreset)
+	// Preset auto-sync: the standing-subscription version of the GitHub import
+	// above, so a collection whose prompts change updates without the operator
+	// re-importing it by hand.
+	r.Get("/api/jailbreak/sync/sources", dashH.HandleListJailbreakSyncSources)
+	r.Put("/api/jailbreak/sync/sources", dashH.HandleSaveJailbreakSyncSources)
+	r.Post("/api/jailbreak/sync/run", dashH.HandleRunJailbreakSync)
+	// GitHub credential and mirror: the api.github.com quota is 60 anonymous
+	// requests an hour, which a library following several collections exhausts
+	// inside one pass. A token raises it to 5,000, and an operator whose network
+	// cannot reach GitHub directly can point both endpoints at a mirror.
+	r.Get("/api/jailbreak/github", dashH.HandleGetJailbreakGithub)
+	r.Put("/api/jailbreak/github/token", dashH.HandleSaveJailbreakGithubToken)
 
 	r.Get("/api/provider-nodes", dashH.HandleGetProviderNodes)
+	// Provider Nodes (Custom Endpoints) — see dashboard/routes.go for the twin registration.
+	r.Post("/api"+dashboard.AvailabilityRoutePath, dashH.HandleCheckProviderNodeAvailability)
 	r.Post("/api/provider-nodes", dashH.HandleCreateProviderNode)
 	r.Put("/api/provider-nodes/{id}", dashH.HandleUpdateProviderNode)
 	r.Delete("/api/provider-nodes/{id}", dashH.HandleDeleteProviderNode)
@@ -363,6 +407,12 @@ func SetupDashboardRoutes(r chi.Router, repo *db.Repo, chatH *chat.ChatHandler) 
 	r.Delete("/api/providers/{id}/models", dashH.HandleDeleteProviderModels)
 	r.Get("/api/providers/{id}/overrides", dashH.HandleGetProviderOverrides)
 	r.Put("/api/providers/{id}/overrides", dashH.HandleSaveProviderOverrides)
+	// Per-model capability overrides. Registered here as well as in
+	// dashboard.RegisterRoutes because that table is mounted by tests only: a
+	// route added there alone answers 200 in a unit test and 404s on the real
+	// server.
+	r.Get("/api/providers/{id}/models/{model}/caps", dashH.HandleGetModelCapsOverride)
+	r.Put("/api/providers/{id}/models/{model}/caps", dashH.HandleSaveModelCapsOverride)
 
 	r.Get("/api/combos", dashH.HandleGetCombos)
 	r.Post("/api/combos", dashH.HandleCreateCombo)
@@ -381,6 +431,10 @@ func SetupDashboardRoutes(r chi.Router, repo *db.Repo, chatH *chat.ChatHandler) 
 	r.Post("/api/combos/{id}/smart/preview", dashH.HandleComboSmartPreview)
 	r.Post("/api/combos/{id}/smart/load", dashH.HandleComboSmartLoad)
 	r.Get("/api/models/meta", dashH.HandleGetModelMeta)
+	// Playground: one chat turn from the dashboard through the engine's own
+	// dispatch. Registered here as well as in dashboard.RegisterRoutes, because
+	// that table is mounted by tests only (see the note on models/meta above).
+	r.Post("/api/playground/chat", dashH.HandlePlaygroundChat)
 	r.Delete("/api/combos/{id}", dashH.HandleDeleteCombo)
 
 	r.Get("/api/proxy-pools", dashH.HandleGetProxyPools)
@@ -401,6 +455,8 @@ func SetupDashboardRoutes(r chi.Router, repo *db.Repo, chatH *chat.ChatHandler) 
 
 	r.Get("/api/keys", dashH.HandleGetApiKeys)
 	r.Post("/api/keys", dashH.HandleCreateApiKey)
+	// Static segment before /api/keys/{id}, which would read "import" as an id.
+	r.Post("/api/keys/import", dashH.HandleImportApiKey)
 	r.Delete("/api/keys/{id}", dashH.HandleDeleteApiKey)
 	r.Put("/api/keys/{id}/toggle", dashH.HandleToggleApiKey)
 	r.Post("/api/keys/{id}/rotate", dashH.HandleRotateApiKey)
@@ -462,6 +518,9 @@ func SetupDashboardRoutes(r chi.Router, repo *db.Repo, chatH *chat.ChatHandler) 
 	r.Post("/api/settings/database/prune", dashH.HandlePruneDatabase)
 	r.Post("/api/settings/database/prune-usage", dashH.HandlePruneUsageHistory)
 	r.Post("/api/settings/database/vacuum", dashH.HandleVacuumDatabase)
+	// Process control. The mirror of dashboard.RegisterRoutes, which is mounted
+	// by tests only; a route added there alone 404s here on the real server.
+	r.Post("/api/system/restart", dashH.HandleRestartGateway)
 	r.Post("/api/settings/proxy-test", dashH.HandleProxyTest)
 	// White-label logo upload: the file lands under DATA_DIR/uploads and
 	// appLogoUrl is rewritten to the path this gateway serves it from.
@@ -566,6 +625,7 @@ func mountOAuthRoutes(r interface {
 	r.Get("/api/oauth/codex/start-proxy", oauthH.HandleCodexStartProxy)
 	r.Get("/api/oauth/codex/poll-status", oauthH.HandleCodexPollStatus)
 	r.Get("/api/oauth/codex/stop-proxy", oauthH.HandleCodexStopProxy)
+	r.Get("/api/oauth/callback-result", oauthH.HandleCallbackResult)
 	r.Get("/api/oauth/authcode/authorize", oauthH.HandleAuthCodeAuthorize)
 	r.Post("/api/oauth/authcode/exchange", oauthH.HandleAuthCodeExchange)
 	r.Get("/api/oauth/trae/authorize", oauthH.HandleTraeAuthorize)
@@ -574,6 +634,9 @@ func mountOAuthRoutes(r interface {
 	r.Post("/api/oauth/windsurf/exchange", oauthH.HandleWindsurfExchange)
 	r.Get("/api/oauth/zed/authorize", oauthH.HandleZedAuthorize)
 	r.Post("/api/oauth/zed/exchange", oauthH.HandleZedExchange)
+	r.Get("/api/oauth/autoclaw/authorize", oauthH.HandleAutoclawAuthorize)
+	r.Get("/api/oauth/autoclaw/captcha-config", oauthH.HandleAutoclawCaptchaConfig)
+	r.Post("/api/oauth/autoclaw/exchange", oauthH.HandleAutoclawExchange)
 	r.Post("/api/oauth/device/start", oauthH.HandleDeviceStart)
 	r.Post("/api/oauth/device/poll", oauthH.HandleDevicePoll)
 	r.Post("/api/oauth/cursor/import", oauthH.HandleCursorImport)
@@ -707,6 +770,12 @@ func SetupServerRouter(r chi.Router, repo *db.Repo, ts *TokenSaverConfig) *chat.
 	r.Get("/api/auth/status", dashH.HandleAuthStatus)
 	r.Post("/api/auth/login", dashH.HandleAuthLogin)
 	r.Post("/api/auth/logout", dashH.HandleAuthLogout)
+	// First-run setup: an anonymous GET/POST pair that lets a fresh install set
+	// the dashboard password from the browser. The handler itself refuses a
+	// completed setup and a non-loopback peer, so the anonymity is only usable
+	// before the gateway is configured.
+	r.Get("/api/setup", dashH.HandleGetSetup)
+	r.Post("/api/setup", dashH.HandlePostSetup)
 	// Deliberately outside the admin group: this is the recovery path for an
 	// operator who cannot log in, so it cannot require the session it is meant
 	// to restore. The handler refuses anything but a loopback peer on the TCP
@@ -735,7 +804,7 @@ func SetupServerRouter(r chi.Router, repo *db.Repo, ts *TokenSaverConfig) *chat.
 		r.Post("/admin/health/reset", func(w http.ResponseWriter, r *http.Request) {
 			provider := r.URL.Query().Get("provider")
 			model := r.URL.Query().Get("model")
-			if err := repo.ResetProviderHealth(provider, model); err != nil {
+			if err := repo.ResetProviderHealth(r.Context(), provider, model); err != nil {
 				handlerutil.WriteJSONError(w, http.StatusInternalServerError, err.Error())
 				return
 			}
@@ -782,6 +851,17 @@ func SetupServerRouter(r chi.Router, repo *db.Repo, ts *TokenSaverConfig) *chat.
 	// windows already depend on, is pinned at boot.
 	defaults := func() middleware.Limits {
 		d := repo.GetRateLimitDefaults()
+		// The per-IP ceiling is read on the same call, so the limiter and the
+		// key defaults can never be resolved from two different settings
+		// snapshots. It is pushed even when the master switch is off: the IP
+		// gate is checked against its own zero value, not against Enabled, so an
+		// operator who configured only a host ceiling still gets it.
+		rateLimiter.SetIPLimits(middleware.IPLimits{
+			PerMinute:   d.PerIPMinute,
+			PerHour:     d.PerIPHour,
+			PerDay:      d.PerIPDay,
+			Concurrency: d.PerIPConcurrency,
+		})
 		if !d.Enabled {
 			return middleware.Limits{}
 		}

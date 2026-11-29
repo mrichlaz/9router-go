@@ -64,6 +64,8 @@ func (h *ChatHandler) forwardGeminiNativeRequest(
 	metrics *streamMetrics,
 	// httpClient is the connection's client, proxy pool included.
 	httpClient *http.Client,
+	// start is when the request reached the handler; see handleGeminiStream.
+	start time.Time,
 ) error {
 	// Extract model
 	var reqMeta struct {
@@ -229,7 +231,7 @@ func (h *ChatHandler) forwardGeminiNativeRequest(
 		}
 		stallReader := proxy.NewStallReaderWithFirstEvent(ctx, resp.Body, cfg.ResolveStallTimeout(proxy.ResolveDefaultStallTimeout()), firstEventTimeout, provider)
 		defer func() { _ = stallReader.Close() }()
-		return h.handleGeminiStream(ctx, w, stallReader, translateResponse, metrics)
+		return h.handleGeminiStream(ctx, w, stallReader, translateResponse, metrics, start)
 	}
 	return h.handleGeminiNonStream(ctx, w, resp.Body, translateResponse, metrics)
 }
@@ -241,16 +243,29 @@ func (h *ChatHandler) StoreAntigravityProjectID(connectionID, pid string) {
 }
 
 func (h *ChatHandler) storeAntigravityProjectID(connectionID, pid string) {
-	if connectionID == "" || pid == "" || h.Repo == nil || h.Repo.RawDB() == nil {
+	if connectionID == "" || pid == "" || h.Repo == nil {
 		return
 	}
 	go func() {
-		if h.Repo == nil || h.Repo.RawDB() == nil {
+		if h.Repo == nil {
 			return
 		}
-		if _, err := h.Repo.RawDB().Exec("UPDATE providerConnections SET data = json_set(data, '$.projectId', ?) WHERE id = ?", pid, connectionID); err != nil {
-			log.Warn("gemini", "update projectId failed", "conn", connectionID, "error", err)
+		ctx := context.Background()
+		existing, _ := h.Repo.GetProviderConnectionByID(connectionID)
+		if existing == nil {
+			return
 		}
+		dataMap := map[string]any{}
+		if jerr := json.Unmarshal([]byte(existing.Data), &dataMap); jerr != nil {
+			dataMap = map[string]any{}
+		}
+		dataMap["projectId"] = pid
+		raw, _ := json.Marshal(dataMap)
+		name := ""
+		if existing.Name != nil {
+			name = *existing.Name
+		}
+		_ = h.Repo.ReplaceProviderConnectionPayload(ctx, connectionID, name, string(raw))
 	}()
 }
 
@@ -348,13 +363,9 @@ func (h *ChatHandler) refreshOAuthTokenIfExpired(connectionID, currentToken stri
 	// stored accessToken before adopting anything.
 	stored, _, readErr := h.oauthRefreshNeeded(connectionID)
 	if readErr == nil && !stored {
-		db := h.Repo.RawDB()
-		row := db.QueryRowContext(context.Background(),
-			"SELECT data FROM providerConnections WHERE id = ?", connectionID)
-		var rawData string
-		if err := row.Scan(&rawData); err == nil {
+		if conn, getErr := h.Repo.GetProviderConnectionByID(connectionID); getErr == nil && conn != nil {
 			var connMap map[string]any
-			if json.Unmarshal([]byte(rawData), &connMap) == nil {
+			if json.Unmarshal([]byte(conn.Data), &connMap) == nil {
 				at, _ := connMap["accessToken"].(string)
 				// Adopt the stored token only when it differs from the
 				// caller's own credential AND the caller's credential is not
@@ -381,13 +392,12 @@ func (h *ChatHandler) refreshOAuthTokenIfExpired(connectionID, currentToken stri
 // and a refresher exists for its provider. It also returns the project id the
 // connection carries, so a caller that skips the refresh still propagates it.
 func (h *ChatHandler) oauthRefreshNeeded(connectionID string) (needs bool, projectID string, err error) {
-	db := h.Repo.RawDB()
-	row := db.QueryRowContext(context.Background(), "SELECT provider, data FROM providerConnections WHERE id = ?", connectionID)
-	var provider string
-	var rawData string
-	if scanErr := row.Scan(&provider, &rawData); scanErr != nil {
+	conn, getErr := h.Repo.GetProviderConnectionByID(connectionID)
+	if getErr != nil || conn == nil {
 		return false, "", nil
 	}
+	provider := conn.Provider
+	rawData := conn.Data
 	var connMap map[string]any
 	if jsonErr := json.Unmarshal([]byte(rawData), &connMap); jsonErr != nil {
 		return false, "", nil
@@ -409,13 +419,12 @@ func (h *ChatHandler) oauthRefreshNeeded(connectionID string) (needs bool, proje
 // refreshOAuthLocked performs the exchange and persists the result. The caller
 // must hold the connection's refresh lock.
 func (h *ChatHandler) refreshOAuthLocked(connectionID, currentToken string) (oauthTokenResult, error) {
-	db := h.Repo.RawDB()
-	row := db.QueryRowContext(context.Background(), "SELECT provider, data FROM providerConnections WHERE id = ?", connectionID)
-	var provider string
-	var rawData string
-	if err := row.Scan(&provider, &rawData); err != nil {
+	conn, getErr := h.Repo.GetProviderConnectionByID(connectionID)
+	if getErr != nil || conn == nil {
 		return oauthTokenResult{token: currentToken, passthrough: true}, nil
 	}
+	provider := conn.Provider
+	rawData := conn.Data
 	var connMap map[string]any
 	if err := json.Unmarshal([]byte(rawData), &connMap); err != nil {
 		return oauthTokenResult{token: currentToken, passthrough: true}, nil
@@ -465,9 +474,8 @@ func (h *ChatHandler) refreshOAuthLocked(connectionID, currentToken string) (oau
 	mergedJSON, err := json.Marshal(existing)
 	if err != nil {
 		log.Error("oauth", "marshal connection data failed", "conn", connectionID, "error", err)
-	} else {
-		_, _ = db.ExecContext(context.Background(), "UPDATE providerConnections SET data = ?, updatedAt = ? WHERE id = ?",
-			string(mergedJSON), time.Now().UTC().Format(time.RFC3339), connectionID)
+	} else if uerr := h.Repo.UpdateConnectionData(context.Background(), connectionID, string(mergedJSON)); uerr != nil {
+		log.Error("oauth", "persist connection data failed", "conn", connectionID, "error", uerr)
 	}
 	newPID := projectID
 	if refreshResult.ProjectID != "" {
@@ -505,13 +513,15 @@ func (h *ChatHandler) forceRefreshOAuthToken(connectionID string) (string, strin
 // forceRefreshLocked is the body of a forced refresh, run while the caller
 // holds the connection's refresh lock.
 func (h *ChatHandler) forceRefreshLocked(connectionID string) (oauthTokenResult, error) {
-	db := h.Repo.RawDB()
-	row := db.QueryRowContext(context.Background(), "SELECT provider, data FROM providerConnections WHERE id = ?", connectionID)
-	var provider string
-	var rawData string
-	if err := row.Scan(&provider, &rawData); err != nil {
+	conn, err := h.Repo.GetProviderConnectionByID(connectionID)
+	if err != nil {
 		return oauthTokenResult{}, err
 	}
+	if conn == nil {
+		return oauthTokenResult{}, fmt.Errorf("connection not found: %s", connectionID)
+	}
+	provider := conn.Provider
+	rawData := conn.Data
 
 	var connMap map[string]any
 	if err := json.Unmarshal([]byte(rawData), &connMap); err != nil {
@@ -555,9 +565,8 @@ func (h *ChatHandler) forceRefreshLocked(connectionID string) (oauthTokenResult,
 		mergedJSON, err := json.Marshal(existing)
 		if err != nil {
 			log.Error("oauth", "marshal conn data failed", "conn", connectionID, "error", err)
-		} else {
-			_, _ = db.ExecContext(context.Background(), "UPDATE providerConnections SET data = ?, updatedAt = ? WHERE id = ?",
-				string(mergedJSON), time.Now().UTC().Format(time.RFC3339), connectionID)
+		} else if uerr := h.Repo.UpdateConnectionData(context.Background(), connectionID, string(mergedJSON)); uerr != nil {
+			log.Error("oauth", "persist connection data failed", "conn", connectionID, "error", uerr)
 		}
 		newPID := oauthData.ProjectID
 		if result.ProjectID != "" {
@@ -600,9 +609,8 @@ func (h *ChatHandler) forceRefreshLocked(connectionID string) (oauthTokenResult,
 	mergedJSON, err := json.Marshal(existing)
 	if err != nil {
 		log.Error("oauth", "marshal conn data failed", "conn", connectionID, "error", err)
-	} else {
-		_, _ = db.ExecContext(context.Background(), "UPDATE providerConnections SET data = ?, updatedAt = ? WHERE id = ?",
-			string(mergedJSON), time.Now().UTC().Format(time.RFC3339), connectionID)
+	} else if uerr := h.Repo.UpdateConnectionData(context.Background(), connectionID, string(mergedJSON)); uerr != nil {
+		log.Error("oauth", "persist connection data failed", "conn", connectionID, "error", uerr)
 	}
 
 	h.clearOAuthAccountPark(connectionID)
@@ -756,7 +764,13 @@ func buildContinuationRequest(body []byte, token string) (string, error) {
 
 // handleGeminiStream processes Gemini stream SSE chunks and translates to OpenAI format.
 // The stream drops the first SSE line (model metadata), then translates each content block SSE.
-func (h *ChatHandler) handleGeminiStream(ctx context.Context, w http.ResponseWriter, upstream io.Reader, translateResponse bool, metrics *streamMetrics) error {
+//
+// start is when the request reached the handler, not when this function runs:
+// it is called after the upstream answered with headers, which on this lane can
+// be 30s later. Measuring TTFT from here reported single-digit milliseconds for
+// a request whose first byte took half a minute, and the client's tokens/s —
+// completion over (total - ttft) — came out an order of magnitude too low.
+func (h *ChatHandler) handleGeminiStream(ctx context.Context, w http.ResponseWriter, upstream io.Reader, translateResponse bool, metrics *streamMetrics, start time.Time) error {
 	hw := proxy.NewHeartbeatWriter(ctx, w, 0)
 	defer hw.Close()
 	flusher := proxy.WriteSSEHeaders(hw)
@@ -766,7 +780,6 @@ func (h *ChatHandler) handleGeminiStream(ctx context.Context, w http.ResponseWri
 		}
 		return ""
 	}()}
-	start := time.Now()
 	// A /v1/responses client is one hop further out: Gemini events become
 	// OpenAI chunks here and those chunks become Responses events, so the
 	// bridge consumes this branch's output instead of the raw writer.

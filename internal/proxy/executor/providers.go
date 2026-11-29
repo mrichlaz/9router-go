@@ -263,8 +263,34 @@ func ForwardKiro(w http.ResponseWriter, req *Request) error {
 		return err
 	}
 
+	mode := kiroCreateResponseMode()
+	hasConversationState := kiroBodyHasConversationState(body)
+
+	// Direct mode: if configured to always use CreateResponse and the body has
+	// conversationState, try it first. Any HTTP answer (ok or not) is used;
+	// only a network failure/no response falls through to legacy.
+	if mode == "always" && hasConversationState {
+		crResp, crErr := tryKiroCreateResponse(ctx, req, body)
+		if crResp != nil {
+			defer func() { _ = crResp.Body.Close() }()
+			return writeKiroCreateResponse(w, req, crResp)
+		}
+		_ = crErr // network failure — continue to legacy
+	}
+
 	resp, err := proxy.ForwardKiro(ctx, req.Client, req.Config, req.APIKey, body, req.IsStream, req.ConnData)
 	if err != nil {
+		// auto: a 429 carrying USER_REQUEST_RATE_EXCEEDED means this account is
+		// enrolled in the create_response_api experiment. Fall back in-request
+		// to /v1/responses; never touch generic 429 cooldown/failover.
+		if mode == "auto" && hasConversationState && kiroRateExceededError(err) {
+			crResp, crErr := tryKiroCreateResponse(ctx, req, body)
+			if crResp != nil {
+				defer func() { _ = crResp.Body.Close() }()
+				return writeKiroCreateResponse(w, req, crResp)
+			}
+			_ = crErr
+		}
 		return fmt.Errorf("ForwardKiro: %w", err)
 	}
 	defer resp.Body.Close()
@@ -272,6 +298,67 @@ func ForwardKiro(w http.ResponseWriter, req *Request) error {
 		return handleKiroStream(w, req, resp.Body)
 	}
 	return handleKiroNonStream(w, req, resp.Body)
+}
+
+// kiroBodyHasConversationState reports whether the translated upstream body is
+// a Kiro conversationState envelope (the only shape CreateResponse accepts).
+func kiroBodyHasConversationState(body []byte) bool {
+	var probe map[string]any
+	if json.Unmarshal(body, &probe) != nil {
+		return false
+	}
+	_, ok := probe["conversationState"]
+	return ok
+}
+
+// kiroRateExceededError matches the experiment's 429 marker without relying on
+// error text: UpstreamError carries the raw body.
+func kiroRateExceededError(err error) bool {
+	var upstream *proxy.UpstreamError
+	if !errors.As(err, &upstream) {
+		return false
+	}
+	return upstream.StatusCode == http.StatusTooManyRequests &&
+		bytes.Contains(upstream.Body, []byte(kiroCreateResponseMarker))
+}
+
+// tryKiroCreateResponse builds and sends the /v1/responses request. A non-nil
+// response means an HTTP answer arrived; nil means a network failure.
+func tryKiroCreateResponse(ctx context.Context, req *Request, kiroBody []byte) (*http.Response, error) {
+	crBody, err := buildKiroCreateResponseBody(kiroBody, req.ModelName, req.ConnData)
+	if err != nil {
+		return nil, err
+	}
+	region := ""
+	if req.ConnData != nil {
+		region, _ = req.ConnData["region"].(string)
+	}
+	endpoint := kiroCreateResponseURL
+	if endpoint == "" {
+		endpoint = kiroCreateResponseEndpoint(region)
+	}
+	headers := buildKiroCreateResponseHeaders(req.APIKey, req.ConnData, crBody)
+	return executeKiroCreateResponse(ctx, req.Client, endpoint, headers, crBody)
+}
+
+// writeKiroCreateResponse turns the CreateResponse HTTP answer into the
+// client's requested format. The CreateResponse output is SSE — never feed it
+// to the binary EventStream parser used by the legacy Kiro path.
+func writeKiroCreateResponse(w http.ResponseWriter, req *Request, resp *http.Response) error {
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		return &proxy.UpstreamError{StatusCode: resp.StatusCode, Body: body, Header: resp.Header}
+	}
+	model := req.ModelName
+	if model == "" {
+		model = "kiro"
+	}
+	stream := kiroCreateResponseStream(req.Ctx, resp.Body, model)
+	defer func() { _ = stream.Close() }()
+	if req.IsStream {
+		return execSSEStream(w, stream, req)
+	}
+	return jsonResponse(req.Ctx, w, stream, req.TranslateResp, req.ResponseBuf)
 }
 
 // kiroUpstreamBody translates an OpenAI chat body into the Kiro envelope,
@@ -333,6 +420,11 @@ func kiroUpstreamBody(req *Request) ([]byte, error) {
 
 // ForwardAzure forwards to Azure OpenAI with dynamic URL from env vars.
 func ForwardAzure(w http.ResponseWriter, req *Request) error {
+	fittedBody, toolNameMap := applyToolNameAlias(req)
+	if len(toolNameMap) > 0 {
+		req.Body = fittedBody
+		req.ToolNameMap = mergeToolNameMaps(req.ToolNameMap, toolNameMap)
+	}
 	var oreq struct {
 		Model string `json:"model"`
 	}
@@ -750,7 +842,7 @@ func ForwardOpencode(w http.ResponseWriter, req *Request) error {
 			return forwardOpencodeRequestDirect(ctx, &cfg, apiKey, transformedBody, req.IsStream)
 		}, opencodeSessionRotation(req, true, hint, func(session string) {
 			cfg.StaticHeaders = proxy.BuildOpenCodeHeaders(baseHeaders, session, req.IsStream)
-		}))
+		}), forgetOpencodeStableSession(req, true, hint))
 		if err != nil {
 			return fmt.Errorf("ForwardOpencode (muse-spark responses): %w", err)
 		}
@@ -841,7 +933,7 @@ func ForwardOpencode(w http.ResponseWriter, req *Request) error {
 		return forwardOpencodeRequestDirect(ctx, &cfg, apiKey, body, true)
 	}, opencodeSessionRotation(req, true, hint, func(session string) {
 		cfg.StaticHeaders = proxy.BuildOpenCodeHeaders(baseHeaders, session, true)
-	}))
+	}), forgetOpencodeStableSession(req, true, hint))
 	if err != nil {
 		return fmt.Errorf("ForwardOpencode: %w", err)
 	}
@@ -1086,6 +1178,7 @@ func ensureMessagesFor(body []byte, provider, model string) []byte {
 	applyClaudeThinkingDisplay(reqMap)
 	applyClaudeThinkingType(reqMap, provider, model)
 	SanitizeClaudeThinking(reqMap)
+	applyClaudeThinkingOffAndToolChoice(reqMap, provider, model)
 	enforceClaudeThinkingSampling(reqMap)
 	delete(reqMap, "stream_options")
 	delete(reqMap, "store")
@@ -1097,6 +1190,12 @@ func ensureMessagesFor(body []byte, provider, model string) []byte {
 	if provider == "minimax" || provider == "minimax-cn" {
 		delete(reqMap, "output_config")
 	}
+	// 6. Carry an OpenAI response_format onto the Claude request. It is an
+	// OpenAI-only field the strict Claude API rejects, and dropping it silently
+	// turns a structured-output ask into free text. Runs last, after every
+	// tool/tool_choice/thinking normalization above, so its decision (forced
+	// tool vs system-prompt instruction) is made on the final request state.
+	translator.CarryClaudeStructuredOutput(reqMap)
 
 	updated, err := marshalStable(reqMap)
 	if err != nil {
@@ -1125,6 +1224,65 @@ func enforceClaudeThinkingSampling(reqMap map[string]any) {
 	if hasTemp || hasTopP {
 		reqMap["temperature"] = 1.0
 		delete(reqMap, "top_p")
+	}
+}
+
+// applyClaudeThinkingOffAndToolChoice ports the Anthropic per-model rules that
+// upstream applies in formats/claude.js prepareClaudeRequest (decolua/9router
+// f3e1f716). Runs on every Claude-bound body so an OpenAI client, a native
+// passthrough and the provider-level "off" override are all covered.
+//
+//   - thinkingCanDisable:false: a model that cannot switch thinking off
+//     (Opus 5.5) must never see thinking.type "disabled" — upstream clamps the
+//     request to minimal effort, drops the thinking block and sets
+//     output_config.effort "low" (thinkingUnified.js applyFormat claude-adaptive).
+//   - thinkingOffType: a model that rejects thinking "disabled" (Sonnet 5.5) takes
+//     thinkingOffType ("between_tools") in its place, and between_tools only
+//     accepts effort up to high.
+//   - forcedToolChoice: a model that rejects forced tool_choice pinning
+//     ("any" or a named tool) gets tool_choice downgraded to "auto". "required"
+//     is left untouched, matching upstream, which only downgrades "any"/"tool".
+func applyClaudeThinkingOffAndToolChoice(reqMap map[string]any, provider, model string) {
+	caps := providers.GetCapabilitiesForModel(provider, model)
+	thinking, _ := reqMap["thinking"].(map[string]any)
+	disabled := thinking != nil && thinking["type"] == "disabled"
+
+	if disabled && !caps.CanDisableThinking() {
+		// thinking can't be switched off: clamp to minimal, drop the block,
+		// and carry the effort on output_config (upstream claude-adaptive).
+		delete(reqMap, "thinking")
+		outCfg, _ := reqMap["output_config"].(map[string]any)
+		if outCfg == nil {
+			outCfg = map[string]any{}
+			reqMap["output_config"] = outCfg
+		}
+		if _, set := outCfg["effort"]; !set {
+			outCfg["effort"] = "low"
+		}
+		disabled = false
+	}
+
+	if disabled && caps.ThinkingOffType != "" {
+		reqMap["thinking"] = map[string]any{"type": caps.ThinkingOffType}
+		if oc, _ := reqMap["output_config"].(map[string]any); oc != nil {
+			switch oc["effort"] {
+			case "xhigh", "max":
+				oc["effort"] = "high"
+			}
+		}
+	}
+
+	if !caps.CanForceToolChoice() {
+		if tc, _ := reqMap["tool_choice"].(map[string]any); tc != nil {
+			switch tc["type"] {
+			case "any", "tool":
+				graded := map[string]any{"type": "auto"}
+				if v, ok := tc["disable_parallel_tool_use"]; ok {
+					graded["disable_parallel_tool_use"] = v
+				}
+				reqMap["tool_choice"] = graded
+			}
+		}
 	}
 }
 
@@ -1331,16 +1489,23 @@ func convertOpenAIMessagesToClaude(messages []any) (systemText string, claudeMes
 		// Anthropic allows only user/assistant/system; OpenAI's newer
 		// "developer" role is the same thing as system.
 		if role == "system" || role == "developer" {
+			// Upstream #5739: client billing headers vary per Claude Code turn and
+			// must not enter the cached system prompt. Anthropic only ignores the
+			// header when it is the separate system[0] block supplied by cloaking.
 			switch c := msgMap["content"].(type) {
 			case string:
-				if strings.TrimSpace(c) != "" {
-					systemParts = append(systemParts, c)
+				text := translator.StripAnthropicBillingHeader(c)
+				if strings.TrimSpace(text) != "" {
+					systemParts = append(systemParts, text)
 				}
 			case []any:
 				for _, block := range c {
 					if bMap, ok := block.(map[string]any); ok {
-						if text, ok := bMap["text"].(string); ok && strings.TrimSpace(text) != "" {
-							systemParts = append(systemParts, text)
+						if text, ok := bMap["text"].(string); ok {
+							text = translator.StripAnthropicBillingHeader(text)
+							if strings.TrimSpace(text) != "" {
+								systemParts = append(systemParts, text)
+							}
 						}
 					}
 				}
@@ -1776,7 +1941,7 @@ func forwardOpencodeGoFree(w http.ResponseWriter, req *Request, cleanModel strin
 		return forwardOpencodeRequestDirect(ctx, &cfg, "public", body, true)
 	}, opencodeSessionRotation(req, true, hint, func(session string) {
 		cfg.StaticHeaders = proxy.BuildOpenCodeHeaders(baseHeaders, session, true)
-	}))
+	}), forgetOpencodeStableSession(req, true, hint))
 	if err != nil {
 		return fmt.Errorf("ForwardOpencodeGo (free lane): %w", err)
 	}

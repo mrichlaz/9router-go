@@ -197,11 +197,19 @@ type Capabilities struct {
 	// default is true, and a table entry that names a thinking format without
 	// this flag must still resolve to true. See CanDisableThinking.
 	ThinkingCanDisable *bool
+	// ThinkingOffType declares how the model wants a "thinking off" request expressed
+	// (e.g. "between_tools" for Claude Sonnet 5.5, which takes thinkingOffType in place
+	// of "disabled"). Empty means "use the standard disabled shape".
+	ThinkingOffType string
 	// ThinkingRange is the {min, max} budget clamp for budget-based formats.
 	ThinkingRange *ThinkingRange
 	// ThinkingEffortSupported reports that the model accepts a reasoning_effort
 	// level on the wire.
 	ThinkingEffortSupported bool
+	// ForcedToolChoice reports whether the model rejects forced tool_choice pinning
+	// (tool_choice:"any"/"required" or a named tool). false means the model 400s on
+	// such choices. Port of upstream capabilities.js forcedToolChoice:false.
+	ForcedToolChoice *bool
 	// ContextWindow and MaxOutput are the token limits declared by the provider
 	// entry. Zero means "unknown, fall back to the model token-limit table".
 	ContextWindow int
@@ -220,6 +228,14 @@ type ThinkingRange struct {
 // switched off.
 func (c Capabilities) CanDisableThinking() bool {
 	return c.ThinkingCanDisable == nil || *c.ThinkingCanDisable
+}
+
+// CanForceToolChoice resolves the tri-state ForcedToolChoice flag: an unset
+// entry means "not specified", which is upstream's default — forced tool_choice
+// is accepted. false means the model 400s on tool_choice "any"/"required" or a
+// named tool.
+func (c Capabilities) CanForceToolChoice() bool {
+	return c.ForcedToolChoice == nil || *c.ForcedToolChoice
 }
 
 var DefaultCapabilities = Capabilities{
@@ -242,18 +258,30 @@ var modelCapabilities = map[string]Capabilities{
 	"claude-opus-5-thinking":         {Vision: true, PDF: true, Reasoning: true, Search: true, Tools: true, ThinkingFormat: "claude-adaptive", ContextWindow: 1000000, MaxOutput: 128000},
 	"claude-opus-5-agentic":          {Vision: true, PDF: true, Reasoning: true, Search: true, Tools: true, ThinkingFormat: "claude-adaptive", ContextWindow: 1000000, MaxOutput: 128000},
 	"claude-opus-5-thinking-agentic": {Vision: true, PDF: true, Reasoning: true, Search: true, Tools: true, ThinkingFormat: "claude-adaptive", ContextWindow: 1000000, MaxOutput: 128000},
-	// Opus 5.5 — experimental preview on Kiro (1M context, 2x credits).
-	"claude-opus-5.5":                  {Vision: true, PDF: true, Reasoning: true, Search: true, Tools: true, ThinkingFormat: "claude-adaptive", ContextWindow: 1000000, MaxOutput: 128000},
-	"claude-opus-5.5-thinking":         {Vision: true, PDF: true, Reasoning: true, Search: true, Tools: true, ThinkingFormat: "claude-adaptive", ContextWindow: 1000000, MaxOutput: 128000},
-	"claude-opus-5.5-agentic":          {Vision: true, PDF: true, Reasoning: true, Search: true, Tools: true, ThinkingFormat: "claude-adaptive", ContextWindow: 1000000, MaxOutput: 128000},
-	"claude-opus-5.5-thinking-agentic": {Vision: true, PDF: true, Reasoning: true, Search: true, Tools: true, ThinkingFormat: "claude-adaptive", ContextWindow: 1000000, MaxOutput: 128000},
+	// Opus 5.5 — experimental preview on Kiro (1M context, 2x credits). Dotted ids
+	// (GitHub Copilot / Kiro / Token Harbor). GitHub Copilot applies the same
+	// Anthropic per-model thinking rules as the dashed ids: it rejects
+	// thinking.type "disabled" (400 "thinking.type.disabled is not supported")
+	// and forced tool_choice (400). thinkingCanDisable:false is set here and
+	// forcedToolChoice:false is read by the Claude request builder to downgrade a
+	// forced tool_choice to auto. Port of upstream decolua/9router commit f3e1f716.
+	"claude-opus-5.5":                  {Vision: true, PDF: true, Reasoning: true, Search: true, Tools: true, ThinkingFormat: "claude-adaptive", ContextWindow: 1000000, MaxOutput: 128000, ThinkingCanDisable: new(false), ForcedToolChoice: new(false)},
+	"claude-opus-5.5-thinking":         {Vision: true, PDF: true, Reasoning: true, Search: true, Tools: true, ThinkingFormat: "claude-adaptive", ContextWindow: 1000000, MaxOutput: 128000, ThinkingCanDisable: new(false), ForcedToolChoice: new(false)},
+	"claude-opus-5.5-agentic":          {Vision: true, PDF: true, Reasoning: true, Search: true, Tools: true, ThinkingFormat: "claude-adaptive", ContextWindow: 1000000, MaxOutput: 128000, ThinkingCanDisable: new(false), ForcedToolChoice: new(false)},
+	"claude-opus-5.5-thinking-agentic": {Vision: true, PDF: true, Reasoning: true, Search: true, Tools: true, ThinkingFormat: "claude-adaptive", ContextWindow: 1000000, MaxOutput: 128000, ThinkingCanDisable: new(false), ForcedToolChoice: new(false)},
 	// Haiku 5.5 is adaptive-only like the rest of the 5.x line (upstream
 	// MODEL_CAPABILITIES): the *claude*haiku* budget pattern would 400 on
 	// thinking.type.enabled.
 	"claude-haiku-5-5": {Vision: true, PDF: true, Reasoning: true, Search: true, Tools: true, ThinkingFormat: "claude-adaptive", ContextWindow: 1000000, MaxOutput: 128000},
-	// Sonnet 5.5 dotted id (Kiro preview / GitHub Copilot / Token Harbor),
-	// same model as the dashed rows below.
-	"claude-sonnet-5.5": {Vision: true, PDF: true, Reasoning: true, Search: true, Tools: true, ThinkingFormat: "claude-adaptive", ContextWindow: 1000000, MaxOutput: 128000},
+	// Sonnet 5.5 dotted id (GitHub Copilot / Kiro / Token Harbor), same model as the
+	// dashed rows below. GitHub Copilot applies Anthropic's per-model thinking rules:
+	// Sonnet 5.5 takes thinkingOffType "between_tools" in place of "disabled" and
+	// rejects forced tool_choice (any/tool). The Claude request builder reads
+	// thinkingOffType to rewrite a disabled thinking block, and forcedToolChoice:false
+	// to downgrade a forced tool_choice to auto. Port of upstream decolua/9router
+	// commit f3e1f716.
+	"claude-sonnet-5.5": {Vision: true, PDF: true, Reasoning: true, Search: true, Tools: true, ThinkingFormat: "claude-adaptive", ContextWindow: 1000000, MaxOutput: 128000, ThinkingOffType: "between_tools", ForcedToolChoice: new(false)},
+
 	// Opus 5.5 on Antigravity (upstream v0.5.99, a07ed95b): all five
 	// effort spellings, 1M window / 128K output. thinkingCanDisable:false is
 	// representable here — without it CanDisableThinking defaults to true and
@@ -268,6 +296,7 @@ var modelCapabilities = map[string]Capabilities{
 	// adding it to the Anthropic request builder too; until then these entries
 	// are knowingly incomplete on that one flag.
 	"claude-opus-5-5":          {Vision: true, Reasoning: true, Search: true, Tools: true, ThinkingFormat: "claude-adaptive", ThinkingCanDisable: new(false), ContextWindow: 1000000, MaxOutput: 128000},
+	"claude-opus-5-5-max":      {Vision: true, Reasoning: true, Search: true, Tools: true, ThinkingFormat: "claude-adaptive", ThinkingCanDisable: new(false), ContextWindow: 1000000, MaxOutput: 128000},
 	"claude-opus-5-5-thinking": {Vision: true, Reasoning: true, Search: true, Tools: true, ThinkingFormat: "claude-adaptive", ThinkingCanDisable: new(false), ContextWindow: 1000000, MaxOutput: 128000},
 	"claude-opus-5-5-high":     {Vision: true, Reasoning: true, Search: true, Tools: true, ThinkingFormat: "claude-adaptive", ThinkingCanDisable: new(false), ContextWindow: 1000000, MaxOutput: 128000},
 	"claude-opus-5-5-medium":   {Vision: true, Reasoning: true, Search: true, Tools: true, ThinkingFormat: "claude-adaptive", ThinkingCanDisable: new(false), ContextWindow: 1000000, MaxOutput: 128000},
@@ -303,6 +332,12 @@ var modelCapabilities = map[string]Capabilities{
 	"claude-sonnet-5-5-high":           {Vision: true, Reasoning: true, Search: true, Tools: true, ThinkingFormat: "claude-adaptive", ContextWindow: 1000000, MaxOutput: 128000},
 	"claude-sonnet-5-5-medium":         {Vision: true, Reasoning: true, Search: true, Tools: true, ThinkingFormat: "claude-adaptive", ContextWindow: 1000000, MaxOutput: 128000},
 	"claude-sonnet-5-5-low":            {Vision: true, Reasoning: true, Search: true, Tools: true, ThinkingFormat: "claude-adaptive", ContextWindow: 1000000, MaxOutput: 128000},
+	"claude-sonnet-5-5-max":            {Vision: true, Reasoning: true, Search: true, Tools: true, ThinkingFormat: "claude-adaptive", ContextWindow: 1000000, MaxOutput: 128000},
+	"gemini-4-neon":                    {Vision: true, PDF: true, AudioInput: true, VideoInput: true, Reasoning: true, Search: true, Tools: true, ContextWindow: 1000000, MaxOutput: 65536},
+	"gemini-4-neon-high":               {Vision: true, PDF: true, AudioInput: true, VideoInput: true, Reasoning: true, Search: true, Tools: true, ContextWindow: 1000000, MaxOutput: 65536},
+	"gemini-4-neon-xhigh":              {Vision: true, PDF: true, AudioInput: true, VideoInput: true, Reasoning: true, Search: true, Tools: true, ContextWindow: 1000000, MaxOutput: 65536},
+	"gemini-4-neon-medium":             {Vision: true, PDF: true, AudioInput: true, VideoInput: true, Reasoning: true, Search: true, Tools: true, ContextWindow: 1000000, MaxOutput: 65536},
+	"gemini-4-neon-low":                {Vision: true, PDF: true, AudioInput: true, VideoInput: true, Reasoning: true, Search: true, Tools: true, ContextWindow: 1000000, MaxOutput: 65536},
 	"claude-sonnet-5":                  {Vision: true, PDF: true, Reasoning: true, Search: true, Tools: true, ThinkingFormat: "claude-adaptive", ContextWindow: 1000000, MaxOutput: 128000},
 	"claude-sonnet-5-thinking":         {Vision: true, PDF: true, Reasoning: true, Search: true, Tools: true, ThinkingFormat: "claude-adaptive", ContextWindow: 1000000, MaxOutput: 128000},
 	"claude-sonnet-5-agentic":          {Vision: true, PDF: true, Reasoning: true, Search: true, Tools: true, ThinkingFormat: "claude-adaptive", ContextWindow: 1000000, MaxOutput: 128000},
@@ -373,26 +408,35 @@ var modelCapabilities = map[string]Capabilities{
 	// a row they fall through to text-only defaults and the client's
 	// reasoning_effort is stripped before it reaches the upstream. Modality
 	// and limit values are taken verbatim from upstream (models.dev).
-	"space-bunny-free":          {Vision: true, VideoInput: true, Reasoning: true, ThinkingFormat: "openai", ContextWindow: 1048576, MaxOutput: 524288},
-	"space-bunny":               {Vision: true, VideoInput: true, Reasoning: true, ThinkingFormat: "openai", ContextWindow: 1048576, MaxOutput: 524288},
-	"big-pickle":                {Reasoning: true, ThinkingFormat: "openai", ContextWindow: 200000, MaxOutput: 32000},
-	"exo-free":                  {Vision: true, Reasoning: true, ThinkingFormat: "openai", ContextWindow: 1048576, MaxOutput: 131072},
-	"fledge-alpha-free":         {Vision: true, Reasoning: true, ThinkingFormat: "openai", ContextWindow: 1048576, MaxOutput: 131072},
-	"longcat-2.0":               {Reasoning: true, ThinkingFormat: "openai", ContextWindow: 1000000, MaxOutput: 131072},
-	"longcat-2.0-free":          {Reasoning: true, ThinkingFormat: "openai", ContextWindow: 1000000, MaxOutput: 131072},
-	"longcat-2.5-preview-free":  {Vision: true, Reasoning: true, ThinkingFormat: "openai", ContextWindow: 1000000, MaxOutput: 131072},
-	"north-mini-code-free":      {Reasoning: true, ThinkingFormat: "openai", ContextWindow: 256000, MaxOutput: 64000},
-	"ring-2.6-1t-free":          {Reasoning: true, ThinkingFormat: "openai", ContextWindow: 262000, MaxOutput: 66000},
-	"x-preview-f-free":          {Vision: true, VideoInput: true, Reasoning: true, ThinkingFormat: "openai", ContextWindow: 1000000, MaxOutput: 131072},
-	"vision-model":              {Vision: true, Reasoning: true, Tools: true, ThinkingFormat: "qwen", ContextWindow: 1000000},
-	"coder-model":               {Reasoning: true, Tools: true, ThinkingFormat: "qwen", ContextWindow: 1000000},
-	"kimi-k3":                   {Vision: true, VideoInput: true, Reasoning: true, Tools: true, ThinkingFormat: "kimi", ThinkingCanDisable: new(false), ContextWindow: 1048576, MaxOutput: 131072},
-	"k3":                        {Vision: true, VideoInput: true, Reasoning: true, Tools: true, ThinkingFormat: "kimi", ThinkingCanDisable: new(false), ContextWindow: 1048576, MaxOutput: 131072},
-	"kimi-k3.1-pro":             {Vision: true, VideoInput: true, Reasoning: true, Tools: true, ThinkingFormat: "kimi", ThinkingCanDisable: new(false), ContextWindow: 1048576, MaxOutput: 131072},
-	"kimi-for-coding":           {Vision: true, VideoInput: true, Reasoning: true, Tools: true, ThinkingFormat: "kimi", ThinkingCanDisable: new(false), ContextWindow: 262144, MaxOutput: 65536},
-	"kimi-for-coding-highspeed": {Vision: true, VideoInput: true, Reasoning: true, Tools: true, ThinkingFormat: "kimi", ThinkingCanDisable: new(false), ContextWindow: 262144, MaxOutput: 65536},
-	"kimi-k2.7-code":            {Vision: true, VideoInput: true, Reasoning: true, Tools: true, ThinkingFormat: "kimi", ThinkingCanDisable: new(false), ContextWindow: 262144, MaxOutput: 65536},
-	"kimi-k2.7-code-highspeed":  {Vision: true, VideoInput: true, Reasoning: true, Tools: true, ThinkingFormat: "kimi", ThinkingCanDisable: new(false), ContextWindow: 262144, MaxOutput: 65536},
+	"space-bunny-free":            {Vision: true, VideoInput: true, Reasoning: true, ThinkingFormat: "openai", ContextWindow: 1048576, MaxOutput: 524288},
+	"space-bunny":                 {Vision: true, VideoInput: true, Reasoning: true, ThinkingFormat: "openai", ContextWindow: 1048576, MaxOutput: 524288},
+	"big-pickle":                  {Reasoning: true, ThinkingFormat: "openai", ContextWindow: 200000, MaxOutput: 32000},
+	"exo-free":                    {Vision: true, Reasoning: true, ThinkingFormat: "openai", ContextWindow: 1048576, MaxOutput: 131072},
+	"fledge-alpha-free":           {Vision: true, Reasoning: true, ThinkingFormat: "openai", ContextWindow: 1048576, MaxOutput: 131072},
+	"longcat-2.0":                 {Reasoning: true, ThinkingFormat: "openai", ContextWindow: 1000000, MaxOutput: 131072},
+	"longcat-2.0-free":            {Reasoning: true, ThinkingFormat: "openai", ContextWindow: 1000000, MaxOutput: 131072},
+	"longcat-2.5-preview-free":    {Vision: true, Reasoning: true, ThinkingFormat: "openai", ContextWindow: 1000000, MaxOutput: 131072},
+	"north-mini-code-free":        {Reasoning: true, ThinkingFormat: "openai", ContextWindow: 256000, MaxOutput: 64000},
+	"ring-2.6-1t-free":            {Reasoning: true, ThinkingFormat: "openai", ContextWindow: 262000, MaxOutput: 66000},
+	"x-preview-f-free":            {Vision: true, VideoInput: true, Reasoning: true, ThinkingFormat: "openai", ContextWindow: 1000000, MaxOutput: 131072},
+	"iceman-free":                 {Reasoning: true, ThinkingFormat: "openai", ContextWindow: 262144, MaxOutput: 131072},
+	"beam-free":                   {ContextWindow: 1048576, MaxOutput: 131072},
+	"flint-40b-free":              {Reasoning: true, ThinkingFormat: "openai", ContextWindow: 262144, MaxOutput: 65536},
+	"nemotron-3.5-super-vl-free":  {Reasoning: true, ThinkingFormat: "openai", ContextWindow: 1048576, MaxOutput: 131072},
+	"jev-1.13-free":               {ContextWindow: 64000, MaxOutput: 32000},
+	"nemotron-3.5-lightning-free": {ContextWindow: 262144, MaxOutput: 262144},
+	"hy4-flash-free":              {Reasoning: true, ThinkingFormat: "openai", ContextWindow: 1048576, MaxOutput: 65536},
+	"vision-model":                {Vision: true, Reasoning: true, Tools: true, ThinkingFormat: "qwen", ContextWindow: 1000000},
+	"coder-model":                 {Reasoning: true, Tools: true, ThinkingFormat: "qwen", ContextWindow: 1000000},
+	"kimi-k3":                     {Vision: true, VideoInput: true, Reasoning: true, Tools: true, ThinkingFormat: "kimi", ThinkingCanDisable: new(false), ContextWindow: 1048576, MaxOutput: 131072},
+	"k3":                          {Vision: true, VideoInput: true, Reasoning: true, Tools: true, ThinkingFormat: "kimi", ThinkingCanDisable: new(false), ContextWindow: 1048576, MaxOutput: 131072},
+	"kimi-k3.1-pro":               {Vision: true, VideoInput: true, Reasoning: true, Tools: true, ThinkingFormat: "kimi", ThinkingCanDisable: new(false), ContextWindow: 1048576, MaxOutput: 131072},
+	"k3.1-pro":                    {Vision: true, VideoInput: true, Reasoning: true, Tools: true, ThinkingFormat: "kimi", ThinkingCanDisable: new(false), ContextWindow: 1048576, MaxOutput: 131072},
+	"k3.1-pro-highspeed":          {Vision: true, VideoInput: true, Reasoning: true, Tools: true, ThinkingFormat: "kimi", ThinkingCanDisable: new(false), ContextWindow: 1048576, MaxOutput: 131072},
+	"kimi-for-coding":             {Vision: true, VideoInput: true, Reasoning: true, Tools: true, ThinkingFormat: "kimi", ThinkingCanDisable: new(false), ContextWindow: 262144, MaxOutput: 65536},
+	"kimi-for-coding-highspeed":   {Vision: true, VideoInput: true, Reasoning: true, Tools: true, ThinkingFormat: "kimi", ThinkingCanDisable: new(false), ContextWindow: 262144, MaxOutput: 65536},
+	"kimi-k2.7-code":              {Vision: true, VideoInput: true, Reasoning: true, Tools: true, ThinkingFormat: "kimi", ThinkingCanDisable: new(false), ContextWindow: 262144, MaxOutput: 65536},
+	"kimi-k2.7-code-highspeed":    {Vision: true, VideoInput: true, Reasoning: true, Tools: true, ThinkingFormat: "kimi", ThinkingCanDisable: new(false), ContextWindow: 262144, MaxOutput: 65536},
 }
 
 // codexExtendedContextWindow is the context window the codex registry
@@ -481,13 +525,18 @@ var providerCapabilities = map[string]map[string]Capabilities{
 		// Without a row hy4-flash-free fell to the 128k floor (no *hy4*
 		// pattern exists). Window pinned only; thinking stays on the family
 		// resolution (the fixture pins it).
-		"hy4-flash-free": {Tools: true, ContextWindow: 1048576, MaxOutput: 65536},
+		"hy4-flash-free":             {Tools: true, ContextWindow: 1048576, MaxOutput: 65536},
+		"iceman-free":                {ContextWindow: 262144, MaxOutput: 131072},
+		"beam-free":                  {ContextWindow: 1048576, MaxOutput: 131072},
+		"flint-40b-free":             {ContextWindow: 262144, MaxOutput: 65536},
+		"nemotron-3.5-super-vl-free": {ContextWindow: 1048576, MaxOutput: 131072},
+		"jev-1.13-free":              {ContextWindow: 64000, MaxOutput: 32000},
 	},
 	"nvidia": {
 		"nvidia/nemotron-3.5-bolt-e4b":                  {Tools: true, ContextWindow: 128000, MaxOutput: 8192},
 		"nvidia/nemotron-3.5-lightning-30b-a3b":         {Reasoning: true, ThinkingFormat: "openai", ContextWindow: 128000, MaxOutput: 8192},
 		"nvidia/nemotron-3-nano-omni-30b-a3b-reasoning": {Reasoning: true, ThinkingFormat: "openai", ContextWindow: 128000, MaxOutput: 8192},
-		"nvidia/nemotron-3-ultra-550b-a55b":             {Reasoning: true, ThinkingFormat: "openai", ContextWindow: 128000, MaxOutput: 8192},
+		"nvidia/nemotron-3-ultra-550b-a55b":             {Tools: true, Reasoning: true, ThinkingFormat: "openai", ContextWindow: 1000000, MaxOutput: 8192},
 		"poolside/laguna-xs-2.1":                        {Tools: true, ContextWindow: 200000, MaxOutput: 32000},
 		"meta/llama-guard-4-12b":                        {ContextWindow: 128000, MaxOutput: 4096},
 		"nvidia/riva-translate-4b-instruct-v2":          {ContextWindow: 128000, MaxOutput: 4096},
@@ -508,16 +557,20 @@ var providerCapabilities = map[string]map[string]Capabilities{
 		// capabilities.js), which differ from both the OpenAI API's and the
 		// sibling GPT-5.6 models' — Sol is wider than Terra/Luna, and the [1m]
 		// variants are wider again.
-		"gpt-6-astra": codexGpt56Caps(272000),
-		"gpt-6-sol":   codexGpt56Caps(272000),
-		"gpt-6-luna":  codexGpt56Caps(272000),
-		"gpt-6.1-sol": codexGpt56Caps(272000),
+		"gpt-6-astra":   codexGpt56Caps(272000),
+		"gpt-6-sol":     codexGpt56Caps(272000),
+		"gpt-6-luna":    codexGpt56Caps(272000),
+		"gpt-6.1-sol":   codexGpt56Caps(272000),
+		"gpt-6.2-astra": codexGpt56Caps(272000),
+		"gpt-6.2-sol":   codexGpt56Caps(272000),
 		// codex-rs/models-manager/models.json: gpt-6.1-terra carries a 500k
 		// window on Codex (the API model is 1.05M; Codex caps the default
 		// window like its siblings).
 		"gpt-6.1-terra":          codexGpt56Caps(500000),
 		"gpt-6-astra[1m]":        codexGpt56Caps(codexExtendedContextWindow),
 		"gpt-6-sol[1m]":          codexGpt56Caps(codexExtendedContextWindow),
+		"gpt-6.2-astra[1m]":      codexGpt56Caps(codexExtendedContextWindow),
+		"gpt-6.2-sol[1m]":        codexGpt56Caps(codexExtendedContextWindow),
 		"gpt-6-luna[1m]":         codexGpt56Caps(codexExtendedContextWindow),
 		"gpt-5.6-sol":            codexGpt56Caps(372000),
 		"gpt-5.6-sol[1m]":        codexGpt56Caps(codexExtendedContextWindow),
@@ -646,6 +699,11 @@ var providerCapabilities = map[string]map[string]Capabilities{
 		"gemini-4-hydrogen-medium": {Vision: true, Reasoning: true, Tools: true, ContextWindow: 1000000},
 		"gemini-4-hydrogen-low":    {Vision: true, Reasoning: true, Tools: true, ContextWindow: 1000000},
 		"gemini-4-hydrogen":        {Vision: true, Reasoning: true, Tools: true, ContextWindow: 1000000},
+		"gemini-4-neon-xhigh":      {Vision: true, Reasoning: true, Tools: true, ContextWindow: 1000000},
+		"gemini-4-neon-high":       {Vision: true, Reasoning: true, Tools: true, ContextWindow: 1000000},
+		"gemini-4-neon-medium":     {Vision: true, Reasoning: true, Tools: true, ContextWindow: 1000000},
+		"gemini-4-neon-low":        {Vision: true, Reasoning: true, Tools: true, ContextWindow: 1000000},
+		"gemini-4-neon":            {Vision: true, Reasoning: true, Tools: true, ContextWindow: 1000000},
 		"gemini-3.8-flash-high":    {Vision: true, Reasoning: true, Tools: true, ContextWindow: 1000000},
 		"gemini-3.8-flash-medium":  {Vision: true, Reasoning: true, Tools: true, ContextWindow: 1000000},
 		"gemini-3.8-flash-low":     {Vision: true, Reasoning: true, Tools: true, ContextWindow: 1000000},
@@ -664,6 +722,8 @@ var providerCapabilities = map[string]map[string]Capabilities{
 		"claude-opus-5-5-medium":   {Vision: true, Reasoning: true, Tools: true, ContextWindow: 1000000},
 		"claude-opus-5-5-low":      {Vision: true, Reasoning: true, Tools: true, ContextWindow: 1000000},
 		"claude-opus-5-5":          {Vision: true, Reasoning: true, Tools: true, ContextWindow: 1000000},
+		"claude-sonnet-5-5-max":    {Vision: true, Reasoning: true, Tools: true, ContextWindow: 1000000},
+		"claude-opus-5-5-max":      {Vision: true, Reasoning: true, Tools: true, ContextWindow: 1000000},
 		"claude-sonnet-4-6":        {Vision: true, Reasoning: true, Tools: true, ContextWindow: 1000000},
 		"claude-opus-4-6-thinking": {Vision: true, Reasoning: true, Tools: true, ContextWindow: 1000000},
 		"gpt-oss-120b-medium":      {Vision: true, Reasoning: true, Tools: true, ContextWindow: 1000000},
@@ -717,6 +777,35 @@ var providerCapabilities = map[string]map[string]Capabilities{
 	// decolua/9router open-sse/providers/capabilities.js (8aef7480).
 	"commandcode": {
 		"claude-haiku-5-5": {Vision: true, Reasoning: true, Search: true, Tools: true, ThinkingFormat: "commandcode", ThinkingEffortSupported: true, ContextWindow: 1000000, MaxOutput: 128000},
+	},
+	"alitp-intl": {
+		"qwen4-max":            {Vision: true, VideoInput: true, Reasoning: true, ThinkingFormat: "qwen", ContextWindow: 1000000, MaxOutput: 393216},
+		"qwen4-max-preview":    {Vision: true, VideoInput: true, Reasoning: true, ThinkingFormat: "qwen", ContextWindow: 1000000, MaxOutput: 393216},
+		"qwen3.8-max":          {Vision: true, VideoInput: true, Reasoning: true, ThinkingFormat: "qwen", ContextWindow: 1000000, MaxOutput: 131072},
+		"qwen3.8-flash":        {Vision: true, Reasoning: true, ThinkingFormat: "qwen", ContextWindow: 1000000, MaxOutput: 131072},
+		"qwen3.7-max":          {Vision: false, Reasoning: true, ThinkingFormat: "qwen", ContextWindow: 1000000, MaxOutput: 131072},
+		"qwen3.7-plus":         {Vision: true, Reasoning: true, ThinkingFormat: "qwen", ContextWindow: 1000000, MaxOutput: 131072},
+		"deepseek-v4-pro-0813": {Reasoning: true, ThinkingFormat: "deepseek", ThinkingEffortSupported: true, ContextWindow: 1000000, MaxOutput: 393216},
+	},
+	"qwencloud": {
+		"qwen4-max":            {Vision: true, VideoInput: true, Reasoning: true, ThinkingFormat: "qwen", ContextWindow: 1000000, MaxOutput: 393216},
+		"qwen4-max-preview":    {Vision: true, VideoInput: true, Reasoning: true, ThinkingFormat: "qwen", ContextWindow: 1000000, MaxOutput: 393216},
+		"qwen3.8-max":          {Vision: true, VideoInput: true, Reasoning: true, ThinkingFormat: "qwen", ContextWindow: 1000000, MaxOutput: 131072},
+		"qwen3.8-flash":        {Vision: true, Reasoning: true, ThinkingFormat: "qwen", ContextWindow: 1000000, MaxOutput: 131072},
+		"qwen3.7-max":          {Vision: false, Reasoning: true, ThinkingFormat: "qwen", ContextWindow: 1000000, MaxOutput: 131072},
+		"qwen3.7-plus":         {Vision: true, Reasoning: true, ThinkingFormat: "qwen", ContextWindow: 1000000, MaxOutput: 131072},
+		"deepseek-v4-pro-0813": {Reasoning: true, ThinkingFormat: "deepseek", ThinkingEffortSupported: true, ContextWindow: 1000000, MaxOutput: 393216},
+	},
+	"autoclaw": {
+		// Verified against the installed AutoClaw 2.6.1 model catalog
+		// snapshot: every model has contextWindow 1,048,576; maxTokens
+		// comes from the same feed (131,072 / 393,216 / 307,200).
+		"zai_auto":                 {Reasoning: true, ThinkingFormat: "qwen", ContextWindow: 1000000, MaxOutput: 131072},
+		"zai_auto-fast":            {Reasoning: true, ThinkingFormat: "qwen", ContextWindow: 1000000, MaxOutput: 393216},
+		"zai_glm-x-preview":        {Reasoning: true, ThinkingFormat: "qwen", ContextWindow: 1000000, MaxOutput: 307200},
+		"zaicoding_glm-5.3":        {Reasoning: true, ThinkingFormat: "qwen", ContextWindow: 1000000, MaxOutput: 307200},
+		"zai_glm-5.3-flash":        {Reasoning: true, ThinkingFormat: "qwen", ContextWindow: 1000000, MaxOutput: 131072},
+		"zai_glm-5.3-flashx-legal": {Reasoning: true, ThinkingFormat: "qwen", ContextWindow: 1000000, MaxOutput: 307200},
 	},
 }
 
@@ -813,7 +902,7 @@ func init() {
 		"hy3":                        {Reasoning: true, Tools: true, ThinkingFormat: "hunyuan", ContextWindow: 256000},
 		"muse-spark-1.2-contributor": {Vision: true, Reasoning: true, Tools: true, ThinkingFormat: "openai", ContextWindow: 1048576, MaxOutput: 131072},
 		"muse-spark-1.3-contributor": {Vision: true, Reasoning: true, Tools: true, ThinkingFormat: "openai", ContextWindow: 1048576, MaxOutput: 131072},
-		"beam-free":                  {Tools: true, ContextWindow: 1048576},
+		"beam-free":                  {Tools: true, ContextWindow: 1048576, MaxOutput: 131072},
 	}
 
 	// OpenCode Zen serves the same free ids as the free lane on the fast PAYG
@@ -824,7 +913,7 @@ func init() {
 	providerCapabilities["opencode-zen"] = map[string]Capabilities{
 		"ling-3.0-flash-fin-free":     {Reasoning: true, Tools: true, ContextWindow: 262144},
 		"nemotron-3-ultra-free":       {Reasoning: true, Tools: true, ContextWindow: 1000000},
-		"nemotron-3.5-lightning-free": {Reasoning: true, Tools: true, ContextWindow: 262144},
+		"nemotron-3.5-lightning-free": {Reasoning: true, Tools: true, ContextWindow: 262144, MaxOutput: 262144},
 		"hy4-flash-free":              {Tools: true, ContextWindow: 1048576, MaxOutput: 65536},
 	}
 
@@ -843,6 +932,8 @@ func init() {
 	// upstream does (open-sse/providers/capabilities.js:
 	// PROVIDER_CAPABILITIES.cx = PROVIDER_CAPABILITIES.codex).
 	providerCapabilities["cx"] = providerCapabilities["codex"]
+	providerCapabilities["oc"] = providerCapabilities["opencode"]
+	providerCapabilities["ocz"] = providerCapabilities["opencode-zen"]
 
 	// The global mcode site serves the identical catalog, so it shares the
 	// table rather than restating it (upstream
@@ -852,9 +943,16 @@ func init() {
 	// zcode: ZCode start-plan lane. The gateway accepts the Anthropic Messages
 	// wire with the same GLM models as the apikey lane; thinking follows the
 	// zai format (the executor already maps it).
+	//
+	// glm-5.4 is published by the models.dev coding-plan feed
+	// (`zai-coding-plan`/`zhipuai-coding-plan`) with a 1M window. It is not yet
+	// in upstream's static capabilities table, whose `*glm-5*` catch-all would
+	// otherwise answer 200k. Keep the static fallback here, and let the
+	// catalog alias in catalog_sync.go make the feed authoritative when loaded.
 	providerCapabilities["zcode"] = map[string]Capabilities{
 		"glm-5.3":       {Vision: true, Reasoning: true, Tools: true, ThinkingFormat: "zai", ThinkingCanDisable: new(false), ContextWindow: 1000000, MaxOutput: 131072},
 		"glm-5.3-flash": {Vision: true, Reasoning: true, Tools: true, ThinkingFormat: "zai", ThinkingCanDisable: new(false), ContextWindow: 1000000, MaxOutput: 131072},
+		"glm-5.4":       {Vision: true, Reasoning: true, Tools: true, ThinkingFormat: "zai", ThinkingCanDisable: new(false), ContextWindow: 1000000, MaxOutput: 131072},
 	}
 	// DaoXE (daoxe) — OpenAI-compatible free tier
 	providerCapabilities["daoxe"] = map[string]Capabilities{
@@ -976,7 +1074,10 @@ func init() {
 	// the same model. pixtral-large/mistral-small-4/saba have no published
 	// window yet and keep the conservative default.
 	providerCapabilities["mistral"] = map[string]Capabilities{
-		"pixtral-12b-2409": {Vision: true, Tools: true, ContextWindow: 128000, MaxOutput: 128000},
+		"mistral-large-latest": {Vision: true, Tools: true, ContextWindow: 1048576},
+		"mistral-large-4":      {Vision: true, Tools: true, ContextWindow: 1048576},
+		"mistral-large-4-0":    {Vision: true, Tools: true, ContextWindow: 1048576},
+		"pixtral-12b-2409":     {Vision: true, Tools: true, ContextWindow: 128000, MaxOutput: 128000},
 	}
 
 	// Cloudflare llama-3.1 fast/awq variants share the 32000 window the
@@ -1576,6 +1677,12 @@ func GetCapabilitiesForModel(provider, model string) Capabilities {
 		res.AudioOutput = true
 	}
 
+	// The operator's pinned fields win over every detection level above. This
+	// is the last word because the sparse override means "I know this endpoint
+	// better than the tables do", so it has to outrank even the name heuristic
+	// and the TTS rule.
+	LookupModelCapsOverride(provider, model).applyToCapabilities(&res)
+
 	capsCacheMu.Lock()
 	capsCache[key] = res
 	capsCacheMu.Unlock()
@@ -1658,6 +1765,8 @@ func mergeCapabilities(base, overlay Capabilities) Capabilities {
 		// overlay as soon as it declares a format, mirroring the JS spread
 		// where an absent key keeps the default.
 		ThinkingCanDisable: base.ThinkingCanDisable,
+		ThinkingOffType:    base.ThinkingOffType,
+		ForcedToolChoice:   base.ForcedToolChoice,
 		// Limits are a declaration, not a flag: an overlay naming no
 		// contextWindow/maxOutput says nothing about them, so the base's
 		// numbers survive. Without this, every provider and exact-model row
@@ -1669,8 +1778,10 @@ func mergeCapabilities(base, overlay Capabilities) Capabilities {
 	if overlay.ThinkingFormat != "" {
 		res.ThinkingFormat = overlay.ThinkingFormat
 		res.ThinkingCanDisable = overlay.ThinkingCanDisable
+		res.ThinkingOffType = overlay.ThinkingOffType
 		res.ThinkingRange = overlay.ThinkingRange
 		res.ThinkingEffortSupported = overlay.ThinkingEffortSupported
+		res.ForcedToolChoice = overlay.ForcedToolChoice
 	}
 	if overlay.ContextWindow != 0 {
 		res.ContextWindow = overlay.ContextWindow
@@ -1700,6 +1811,8 @@ type CapabilitiesDetail struct {
 	ThinkingCanDisable      bool    `json:"thinkingCanDisable"`
 	ThinkingRange           any     `json:"thinkingRange"`
 	ThinkingEffortSupported bool    `json:"thinkingEffortSupported"`
+	ThinkingOffType         string  `json:"thinkingOffType,omitempty"`
+	ForcedToolChoice        *bool   `json:"forcedToolChoice,omitempty"`
 	ContextWindow           int     `json:"contextWindow,omitempty"`
 	MaxOutput               int     `json:"maxOutput,omitempty"`
 }
@@ -1840,7 +1953,14 @@ func GetCapabilitiesDetailForModel(provider, model string) CapabilitiesDetail {
 	if caps.ThinkingRange != nil {
 		thinkingRange = caps.ThinkingRange
 	}
-	return CapabilitiesDetail{
+	return finishCapsDetail(caps, cw, maxOut, thinkingFormat, thinkingRange, provider, model)
+}
+
+// finishCapsDetail assembles the wire block and stamps the operator's pinned
+// fields on last, so a number the chain above resolved cannot override a
+// declaration made on purpose.
+func finishCapsDetail(caps Capabilities, cw, maxOut int, thinkingFormat *string, thinkingRange any, provider, model string) CapabilitiesDetail {
+	detail := CapabilitiesDetail{
 		Vision:                  caps.Vision,
 		PDF:                     caps.PDF,
 		AudioInput:              caps.AudioInput,
@@ -1855,9 +1975,13 @@ func GetCapabilitiesDetailForModel(provider, model string) CapabilitiesDetail {
 		ThinkingCanDisable:      caps.CanDisableThinking(),
 		ThinkingRange:           thinkingRange,
 		ThinkingEffortSupported: caps.ThinkingEffortSupported,
+		ThinkingOffType:         caps.ThinkingOffType,
+		ForcedToolChoice:        caps.ForcedToolChoice,
 		ContextWindow:           cw,
 		MaxOutput:               maxOut,
 	}
+	LookupModelCapsOverride(provider, model).applyToDetail(&detail)
+	return detail
 }
 
 // lookupCustomModelCaps resolves a custom model row by its exact id first and

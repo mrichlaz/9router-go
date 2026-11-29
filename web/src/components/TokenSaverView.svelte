@@ -42,6 +42,12 @@
   >([])
   let rtkFiltersLoading = $state(false)
   let rtkRawRetention = $state<'never' | 'failures' | 'always'>('never')
+  // Cross-turn tool-output dedup: a tool result identical to an earlier one in
+  // the same conversation is replaced by a short reference to it.
+  let toolDedupEnabled = $state(false)
+  // Context compaction: tool outputs behind the protected head and tail fold
+  // into head/tail stubs once the request outgrows the model's budget.
+  let compactEnabled = $state(false)
 
   // RTK Test Bench State
   let rtkTestInput = $state('')
@@ -145,9 +151,13 @@
   // model reads; suffix is its last word, which is what survives a turn of
   // untrusted content.
   let systemPromptEnabled = $state(false)
+  let reaAllowEnabled = $state(false)
   let systemPromptPrefix = $state('')
   let systemPromptSuffix = $state('')
   let semanticCacheEnabled = $state(false)
+  // Exact-match response cache: its own switch, reachable without the
+  // semantic one — identical requests replay without a provider call.
+  let promptCacheEnabled = $state(false)
   let semanticCacheTTL = $state('1440')
   let semanticCacheMaxEntries = $state('1000')
   let locale = $state('en')
@@ -266,6 +276,8 @@
       if (settings.rtkCategories && typeof settings.rtkCategories === 'object') rtkCategories = { ...rtkCategories, ...settings.rtkCategories }
       if (settings.rtkFilters && typeof settings.rtkFilters === 'object') rtkFilters = { ...settings.rtkFilters }
       if (settings.rtkRawRetention === 'never' || settings.rtkRawRetention === 'failures' || settings.rtkRawRetention === 'always') rtkRawRetention = settings.rtkRawRetention
+      if (typeof settings.toolDedupEnabled === 'boolean') toolDedupEnabled = settings.toolDedupEnabled
+      if (typeof settings.compactEnabled === 'boolean') compactEnabled = settings.compactEnabled
 
       if (typeof settings.headroomEnabled === 'boolean') headroomEnabled = settings.headroomEnabled
       if (typeof settings.headroomAutostart === 'boolean') headroomAutostart = settings.headroomAutostart
@@ -293,9 +305,11 @@
       if (typeof settings.adhdEnabled === 'boolean') adhdEnabled = settings.adhdEnabled
       if (typeof settings.adhdLevel === 'string' && settings.adhdLevel) adhdLevel = settings.adhdLevel
       if (typeof settings.systemPromptEnabled === 'boolean') systemPromptEnabled = settings.systemPromptEnabled
+      if (typeof settings.reaAllowEnabled === 'boolean') reaAllowEnabled = settings.reaAllowEnabled
       if (typeof settings.systemPromptPrefix === 'string') systemPromptPrefix = settings.systemPromptPrefix
       if (typeof settings.systemPromptSuffix === 'string') systemPromptSuffix = settings.systemPromptSuffix
       if (typeof settings.semanticCacheEnabled === 'boolean') semanticCacheEnabled = settings.semanticCacheEnabled
+      if (typeof settings.promptCacheEnabled === 'boolean') promptCacheEnabled = settings.promptCacheEnabled
       if (typeof settings.semanticCacheTTL === 'number' && settings.semanticCacheTTL > 0) semanticCacheTTL = String(settings.semanticCacheTTL)
       if (typeof settings.semanticCacheMaxEntries === 'number' && settings.semanticCacheMaxEntries > 0) semanticCacheMaxEntries = String(settings.semanticCacheMaxEntries)
     }
@@ -380,6 +394,21 @@
   function handleSelectRtkRetention(retention: 'never' | 'failures' | 'always') {
     rtkRawRetention = retention
     patchSetting({ rtkRawRetention: retention })
+  }
+
+  async function handleToggleToolDedup(value: boolean) {
+    toolDedupEnabled = value
+    await patchSetting({ toolDedupEnabled: value })
+  }
+
+  async function handleToggleCompact(value: boolean) {
+    compactEnabled = value
+    await patchSetting({ compactEnabled: value })
+  }
+
+  async function handleTogglePromptCache(value: boolean) {
+    promptCacheEnabled = value
+    await patchSetting({ promptCacheEnabled: value })
   }
 
   function handleSetRtkPreset(type: 'git' | 'test' | 'docker') {
@@ -786,6 +815,11 @@ f6e5d4c3b2a1   redis:7-alpine "docker-entrypoint.s…"   2 hours ago     Up 2 ho
   function handleToggleSystemPrompt(value: boolean) {
     systemPromptEnabled = value
     patchSetting({ systemPromptEnabled: value })
+  }
+
+  function handleToggleReaAllow(value: boolean) {
+    reaAllowEnabled = value
+    patchSetting({ reaAllowEnabled: value })
   }
 
   function saveSystemPrompt() {
@@ -1353,6 +1387,46 @@ f6e5d4c3b2a1   redis:7-alpine "docker-entrypoint.s…"   2 hours ago     Up 2 ho
         {/if}
       </div>
     {/if}
+
+    <!-- 1b. Deduplicate repeated tool output -->
+    <div class="flex items-center justify-between py-4 border-t border-border gap-4 flex-wrap">
+      <div class="min-w-0 flex-1">
+        <div class="flex items-center gap-2 flex-wrap">
+          <p class="font-medium">Deduplicate repeated tool output</p>
+          <span class="text-xs px-2 py-0.5 rounded font-medium {toolDedupEnabled ? 'bg-success/15 text-success' : 'bg-surface-3 text-text-muted'}">
+            {toolDedupEnabled ? 'Active' : 'Disabled'}
+          </span>
+        </div>
+        <p class="text-sm text-text-muted mt-1">
+          A tool result identical to an earlier one in the same conversation is replaced by a short reference to it — re-sent history stops being billed twice
+        </p>
+      </div>
+      <Toggle
+        checked={toolDedupEnabled}
+        label="Deduplicate repeated tool output"
+        onChange={() => handleToggleToolDedup(!toolDedupEnabled)}
+      />
+    </div>
+
+    <!-- 1c. Compact aged tool output by model budget -->
+    <div class="flex items-center justify-between py-4 border-t border-border gap-4 flex-wrap">
+      <div class="min-w-0 flex-1">
+        <div class="flex items-center gap-2 flex-wrap">
+          <p class="font-medium">Compact aged tool output</p>
+          <span class="text-xs px-2 py-0.5 rounded font-medium {compactEnabled ? 'bg-success/15 text-success' : 'bg-surface-3 text-text-muted'}">
+            {compactEnabled ? 'Active' : 'Disabled'}
+          </span>
+        </div>
+        <p class="text-sm text-text-muted mt-1">
+          Once a conversation outgrows the serving model's context budget, tool outputs behind the protected head and tail fold into short head/tail stubs — long agent histories stop growing without bound. The system prompt, the first request and the most recent turns are never folded
+        </p>
+      </div>
+      <Toggle
+        checked={compactEnabled}
+        label="Compact aged tool output"
+        onChange={() => handleToggleCompact(!compactEnabled)}
+      />
+    </div>
 
     <!-- 2. Compress context (Headroom) -->
     <div class="py-4 border-t border-border">
@@ -2002,6 +2076,30 @@ f6e5d4c3b2a1   redis:7-alpine "docker-entrypoint.s…"   2 hours ago     Up 2 ho
       </div>
     {/if}
 
+    <!-- REA allow toggle -->
+    <div class="flex items-center justify-between pt-4 mt-4 border-t border-border gap-4 flex-wrap">
+      <div class="min-w-0 flex-1">
+        <p class="font-medium">
+          REA allow{' '}
+          <a
+            href="https://github.com/morluto/rea"
+            target="_blank"
+            rel="noreferrer"
+            class="text-xs font-normal text-primary underline hover:opacity-80"
+          >
+            morluto/rea
+          </a>
+        </p>
+        <p class="text-sm text-text-muted">
+          Replaces the built-in security-policy paragraphs with REA reverse-engineering guidance and injects it into requests that carry none
+        </p>
+      </div>
+      <Toggle
+        checked={reaAllowEnabled}
+        onChange={() => handleToggleReaAllow(!reaAllowEnabled)}
+      />
+    </div>
+
     <!-- 7. Prompt & Response Cache -->
     <div class="flex items-center justify-between pt-4 mt-4 border-t border-border gap-4 flex-wrap">
       <div class="min-w-0 flex-1">
@@ -2020,7 +2118,33 @@ f6e5d4c3b2a1   redis:7-alpine "docker-entrypoint.s…"   2 hours ago     Up 2 ho
 
       <div class="flex items-center gap-2 shrink-0">
         <Toggle
+          checked={promptCacheEnabled}
+          label="Prompt / Response Cache"
+          onChange={() => handleTogglePromptCache(!promptCacheEnabled)}
+        />
+      </div>
+    </div>
+
+    <!-- 7b. Semantic cache -->
+    <div class="flex items-center justify-between pt-4 border-t border-border gap-4 flex-wrap">
+      <div class="min-w-0 flex-1">
+        <div class="flex items-center gap-2 flex-wrap">
+          <p class="font-medium">
+            Semantic cache
+          </p>
+          <span class="text-xs px-2 py-0.5 rounded font-medium {semanticCacheEnabled ? 'bg-success/15 text-success' : 'bg-surface-3 text-text-muted'}">
+            {semanticCacheEnabled ? 'Active' : 'Disabled'}
+          </span>
+        </div>
+        <p class="text-xs text-text-muted mt-1">
+          Answers a request that is close enough to an earlier one, not just byte-identical. Stronger savings, and the one layer that can answer a question the client did not literally ask — keep it on only where that is acceptable.
+        </p>
+      </div>
+
+      <div class="flex items-center gap-2 shrink-0">
+        <Toggle
           checked={semanticCacheEnabled}
+          label="Semantic cache"
           onChange={() => {
             semanticCacheEnabled = !semanticCacheEnabled
             patchSetting({ semanticCacheEnabled })
@@ -2029,7 +2153,7 @@ f6e5d4c3b2a1   redis:7-alpine "docker-entrypoint.s…"   2 hours ago     Up 2 ho
       </div>
     </div>
 
-    {#if semanticCacheEnabled}
+    {#if semanticCacheEnabled || promptCacheEnabled}
       <div class="mt-3 p-3 rounded-lg bg-surface-2 border border-border/50 space-y-3">
         <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
           <div>
@@ -2232,7 +2356,12 @@ f6e5d4c3b2a1   redis:7-alpine "docker-entrypoint.s…"   2 hours ago     Up 2 ho
 
 <!-- MODAL: Confirmation for Extras -->
 {#if extrasConfirm}
-  <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4">
+  <div
+    class="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4"
+    onclick={(e) => {
+      if (e.target === e.currentTarget) extrasConfirm = null
+    }}
+  >
     <div class="w-full max-w-sm p-6 rounded-2xl bg-surface border border-border shadow-2xl space-y-4">
       <div class="space-y-1">
         <h3 class="text-base font-bold text-text-main">{extrasConfirm.title}</h3>

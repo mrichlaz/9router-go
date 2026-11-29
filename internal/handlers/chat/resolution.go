@@ -53,11 +53,14 @@ func NewChatHandler(repo *db.Repo, ts ...*shared.TokenSaverConfig) *ChatHandler 
 	}
 	// Exact-prompt cache: keyed on an identical request body, bounded in BYTES
 	// rather than entries so its footprint stays predictable on the small host
-	// this gateway runs on. Only armed when the semantic cache is on — they are
-	// two halves of one feature and a caller that turned caching off does not
-	// want either half running.
+	// this gateway runs on. Constructed unconditionally, like the semantic
+	// cache above: the arm condition lives in the request path
+	// (PromptCacheEnabled), so an operator flipping the dashboard switch gets
+	// a live cache instead of one that only appears after a restart. A cache
+	// built only when the flag was already true at construction times made the
+	// exact layer the one response cache a dashboard toggle could not reach.
 	var pc *promptcache.Cache
-	if cfg != nil && cfg.SemanticCacheEnabled() {
+	if cfg != nil {
 		pc = promptcache.NewWithConfig(promptcache.Config{
 			Capacity:      cfg.SemanticCacheMaxEntries(),
 			TTL:           time.Duration(cfg.SemanticCacheTTL()) * time.Minute,
@@ -99,6 +102,49 @@ func (h *ChatHandler) SetRateLimiter(rl *middleware.RateLimiter) {
 // Exported so other handlers (media, responses, etc.) can resolve model names.
 func (h *ChatHandler) ResolveModel(modelStr string) (*ModelInfo, error) {
 	return h.resolveModel(modelStr)
+}
+
+// resolveModelWithPrefs is resolveModel plus the request-level provider
+// preferences (the OpenRouter-style "provider" object): a combo's member
+// list is filtered and reordered by the caller's steer, and a single-model
+// request is rejected when its one provider is excluded. The zero-value
+// preferences are a no-op wrapper, so the dispatch paths that carry none
+// behave exactly as resolveModel does.
+func (h *ChatHandler) resolveModelWithPrefs(modelStr string, prefs providerPreferences) (*ModelInfo, error) {
+	info, err := h.resolveModel(modelStr)
+	if err != nil || info == nil || !prefs.active() {
+		return info, err
+	}
+	prefixToNode, nerr := h.nodePrefixToIDMap()
+	if nerr != nil {
+		return nil, fmt.Errorf("provider preferences cannot be enforced: %w", nerr)
+	}
+	if len(info.ComboModels) > 0 {
+		kept, ferr := prefs.filterCandidates(info.ComboModels, prefixToNode)
+		if ferr != nil {
+			return nil, ferr
+		}
+		// The combo's primary fields describe what a client sees first —
+		// the context-window lookup and the usage row read Provider/Model —
+		// so they must describe the first surviving member as resolution
+		// resolves it, not as the entry string spells it: a surviving
+		// "bn/model" member carries the node's id and a connection, and a
+		// textual split would hand the Messages/Responses setup the prefix
+		// instead. Resolve it; fall back to the split only when the entry
+		// no longer resolves (no active connection behind the node).
+		if first := h.resolveModelEntry(kept[0]); first != nil {
+			info.Provider, info.Model, info.ConnectionID = first.Provider, first.Model, first.ConnectionID
+		} else {
+			info.Provider, info.Model = splitProviderModel(kept[0])
+			info.ConnectionID = ""
+		}
+		info.ComboModels = kept
+		return info, nil
+	}
+	if serr := prefs.allowsSingle(info.Provider, prefixToNode); serr != nil {
+		return nil, serr
+	}
+	return info, nil
 }
 
 // resolveProviderAlias resolves a provider alias to its canonical ID.

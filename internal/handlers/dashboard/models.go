@@ -39,6 +39,14 @@ func (h *DashboardHandler) HandleGetCustomModels(w http.ResponseWriter, r *http.
 	})
 }
 
+func sanitizeUpstreamModelID(v string) string {
+	trimmed := strings.TrimSpace(v)
+	if trimmed == "" || len(trimmed) > 256 || strings.ContainsAny(trimmed, "\r\n\x00") {
+		return ""
+	}
+	return trimmed
+}
+
 // HandleSaveCustomModel handles POST /api/models/custom.
 // Saves a custom model definition to kv scope customModels.
 func (h *DashboardHandler) HandleSaveCustomModel(w http.ResponseWriter, r *http.Request) {
@@ -97,6 +105,17 @@ func (h *DashboardHandler) HandleSaveCustomModel(w http.ResponseWriter, r *http.
 		handlerutil.WriteJSON(w, http.StatusBadRequest, map[string]any{
 			"error": reason,
 			"code":  "INVALID_ID",
+			"id":    modelID,
+		})
+		return
+	}
+	if raw, ok := data["upstreamModelId"].(string); ok {
+		data["upstreamModelId"] = sanitizeUpstreamModelID(raw)
+	}
+	if err := validateCustomModelExtraBody(body, data, key); err != nil {
+		handlerutil.WriteJSON(w, http.StatusBadRequest, map[string]any{
+			"error": err.Error(),
+			"code":  "INVALID_EXTRA_BODY",
 			"id":    modelID,
 		})
 		return
@@ -169,6 +188,7 @@ func (h *DashboardHandler) HandleDeleteCustomModel(w http.ResponseWriter, r *htt
 	if removedModelID != "" && removedProv != "" {
 		h.appendDisabledModels(removedProv, []string{removedModelID})
 		chat.InvalidateLiveCatalog(removedProv)
+		h.pruneDeletedModelsFromCombosBestEffort(r.Context(), removedProv, []string{removedModelID})
 	}
 
 	// The model is gone, so every combo a rule put it into must drop it. This
@@ -249,6 +269,7 @@ func (h *DashboardHandler) HandleDeleteProviderModels(w http.ResponseWriter, r *
 
 	sort.Strings(removedModels)
 	sort.Strings(removedAliases)
+	h.pruneDeletedModelsFromCombosBestEffort(r.Context(), provider, disabledIDs)
 	// A whole node's models just stopped existing, so every combo a rule put
 	// them into must drop them. Same best-effort rule as the single delete: the
 	// operator's write is already answered.

@@ -150,6 +150,7 @@ func buildApp(self string) *cli.App {
 			},
 		},
 		Commands: []*cli.Command{
+			dbCommand(),
 			{
 				Name:  "version",
 				Usage: "Display version details and check for updates",
@@ -212,6 +213,11 @@ func buildApp(self string) *cli.App {
 				},
 			},
 			{
+				Name:   "serve",
+				Usage:  "Run the gateway in the foreground without the interactive menu",
+				Action: runServer,
+			},
+			{
 				Name:   "start",
 				Usage:  "Start the gateway in the background and return (same as --background)",
 				Action: startDetached,
@@ -231,6 +237,7 @@ func buildApp(self string) *cli.App {
 				Usage:  "Show whether the background gateway is running",
 				Action: statusDetached,
 			},
+			doctorCommand(),
 			{
 				Name:  "logs",
 				Usage: "Print the tail of the background run log",
@@ -245,9 +252,9 @@ func buildApp(self string) *cli.App {
 				Subcommands: []*cli.Command{
 					{
 						Name:  "install",
-						Usage: "Install autostart (systemd user unit, launchd agent, OpenRC/runit service, cron @reboot, or scheduled task)",
+						Usage: "Install autostart (systemd user unit, launchd agent, OpenRC/runit service, cron @reboot, scheduled task, or Windows Run key)",
 						Flags: []cli.Flag{
-							&cli.StringFlag{Name: "backend", Usage: "force a backend: systemd, launchd, openrc, runit, cron"},
+							&cli.StringFlag{Name: "backend", Usage: "force a backend: systemd, launchd, openrc, runit, cron, windows-task, windows-run"},
 						},
 						Action: serviceInstall,
 					},

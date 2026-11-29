@@ -39,7 +39,10 @@ const (
 
 // protectedSettingKeys may never be written by the dashboard client — matches
 // Next's PROTECTED_SETTING_KEYS (the hashed password lives in settings too).
-var protectedSettingKeys = []string{"password", "mitmSudoEncrypted"}
+// tokenVersion is the session revocation epoch: a client that could write it
+// could resurrect every token a password change revoked, which is the one
+// property the epoch exists to guarantee.
+var protectedSettingKeys = []string{"password", "tokenVersion", "mitmSudoEncrypted"}
 
 // writePlainError answers with Next's flat { error: "message" } shape instead of
 // the OpenAI-style envelope, because the dashboard UI reads data.error as text.
@@ -81,6 +84,17 @@ func (h *DashboardHandler) HandleUpdateSettings(w http.ResponseWriter, r *http.R
 		updates = map[string]any{}
 	}
 
+	// A protected key is refused before anything is applied. Rejecting it after
+	// the password block (where it used to sit) meant a payload carrying both
+	// newPassword and tokenVersion changed the password, revoked every session,
+	// and only then answered 400 — a failed request with a lasting effect.
+	for _, key := range protectedSettingKeys {
+		if _, ok := updates[key]; ok {
+			handlerutil.WriteJSONError(w, http.StatusBadRequest, "setting "+key+" is read-only")
+			return
+		}
+	}
+
 	// Password change carries current/new instead of a direct `password` write.
 	if _, wantsPasswordChange := updates["newPassword"]; wantsPasswordChange {
 		newPassword, _ := updates["newPassword"].(string)
@@ -91,20 +105,26 @@ func (h *DashboardHandler) HandleUpdateSettings(w http.ResponseWriter, r *http.R
 			handlerutil.WriteJSONError(w, http.StatusBadRequest, "newPassword is required")
 			return
 		}
+		// Read the caller's identity BEFORE the change. The change bumps the
+		// epoch, which invalidates the very token this claim set comes from, so
+		// reading it afterwards would always come back empty and turn an SSO
+		// operator into a "Password user".
+		extra := auth.SessionClaims{}
+		if claims := auth.SessionClaimSet(r); claims != nil {
+			extra = *claims
+		}
 		if err := h.changeDashboardPassword(currentPassword, newPassword); err != nil {
 			handlerutil.WriteJSONError(w, http.StatusUnauthorized, err.Error())
 			return
 		}
+		// The change revoked every session, the caller's included: re-issue the
+		// cookie so the operator who made the change stays signed in.
+		if token, signErr := auth.SignWith(auth.Secret(), time.Now(), extra); signErr == nil {
+			auth.SetCookie(w, r, token)
+		}
 	} else {
 		delete(updates, "currentPassword")
 		delete(updates, "newPassword")
-	}
-
-	for _, key := range protectedSettingKeys {
-		if _, ok := updates[key]; ok {
-			handlerutil.WriteJSONError(w, http.StatusBadRequest, "setting "+key+" is read-only")
-			return
-		}
 	}
 
 	if err := validateProviderThinking(updates["providerThinking"]); err != nil {
@@ -270,7 +290,7 @@ func (h *DashboardHandler) HandleImportDatabase(w http.ResponseWriter, r *http.R
 // HandleProxyTest handles POST /api/settings/proxy-test: HEAD a test URL
 // through the candidate proxy and report reachability + latency.
 func (h *DashboardHandler) HandleProxyTest(w http.ResponseWriter, r *http.Request) {
-	reqBytes, err := io.ReadAll(r.Body)
+	reqBytes, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
 	if err != nil {
 		writePlainError(w, http.StatusBadRequest, "failed to read body")
 		return
@@ -300,6 +320,11 @@ func (h *DashboardHandler) HandleProxyTest(w http.ResponseWriter, r *http.Reques
 	if testURL == "" {
 		testURL = proxyDefaultURL
 	}
+	parsedTest, err := url.Parse(testURL)
+	if err != nil || (parsedTest.Scheme != "http" && parsedTest.Scheme != "https") || parsedTest.Host == "" {
+		handlerutil.WriteJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "Invalid test URL: " + testURL})
+		return
+	}
 	timeout := proxyTimeout
 	if body.TimeoutMS > 0 {
 		timeout = time.Duration(body.TimeoutMS) * time.Millisecond
@@ -314,7 +339,7 @@ func (h *DashboardHandler) HandleProxyTest(w http.ResponseWriter, r *http.Reques
 		Timeout:   timeout,
 	}
 	started := time.Now()
-	req, err := http.NewRequest(http.MethodHead, testURL, nil)
+	req, err := http.NewRequestWithContext(r.Context(), http.MethodHead, testURL, nil)
 	if err != nil {
 		handlerutil.WriteJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
 		return
@@ -326,8 +351,8 @@ func (h *DashboardHandler) HandleProxyTest(w http.ResponseWriter, r *http.Reques
 		handlerutil.WriteJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
-	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, resp.Body)
+	defer func() { _ = resp.Body.Close() }()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
 
 	elapsedMs := time.Since(started).Milliseconds()
 	ok := resp.StatusCode >= 200 && resp.StatusCode < 300
@@ -373,7 +398,18 @@ func (h *DashboardHandler) changeDashboardPassword(currentPassword, newPassword 
 	if err != nil {
 		return err
 	}
-	return h.Repo.UpdateSettingsRaw(map[string]any{"password": string(hashed)})
+	// The epoch rides in the same write as the password: a stored password the
+	// tokens still match, with an epoch that says otherwise, is the one state
+	// that must never be observable.
+	next := auth.SessionTokenVersion(raw) + 1
+	if err := h.Repo.UpdateSettingsRaw(map[string]any{
+		"password":     string(hashed),
+		"tokenVersion": next,
+	}); err != nil {
+		return err
+	}
+	auth.SetSessionEpoch(next, auth.PasswordFingerprint(string(hashed)))
+	return nil
 }
 
 // verifyDashboardPassword mirrors Next's verifyDashboardPassword: a stored
@@ -452,10 +488,15 @@ func validateProviderThinking(v any) error {
 // unlimited while the rate limiter stays on.
 var numericSettingKeys = []string{
 	"defaultRpm", "defaultTpm", "defaultConcurrency", "rateWindowSeconds",
+	"perIpRpm", "perIpRph", "perIpRpd", "perIpConcurrency",
 	"retentionDays", "maxRequestRecords", "usageHistoryRetentionDays",
 	"rtkMaxLines", "rtkMaxChars", "headroomTimeoutMs",
 	"semanticCacheTTL", "semanticCacheMaxEntries",
 	"stickyRoundRobinLimit", "comboStickyRoundRobinLimit",
+	"comboMemberAttemptCap",
+	// db owns the key name; the validator is the third reader, not a fourth
+	// literal.
+	db.TotalRequestTimeoutSetting,
 }
 
 func validateNumericSettings(updates map[string]any) error {
@@ -801,8 +842,11 @@ func (h *DashboardHandler) importDatabase(ctx context.Context, payload map[strin
 		}
 		data := restData(c, "id", "provider", "authType", "name", "email", "priority", "isActive", "createdAt", "updatedAt")
 		if _, err := tx.Exec(
-			`INSERT OR REPLACE INTO providerConnections(id, provider, authType, name, email, priority, isActive, data, createdAt, updatedAt)
-			 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			`INSERT INTO providerConnections(id, provider, authType, name, email, priority, isActive, data, createdAt, updatedAt)
+			 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET
+			 provider=excluded.provider, authType=excluded.authType, name=excluded.name, email=excluded.email,
+			 priority=excluded.priority, isActive=excluded.isActive, data=excluded.data,
+			 createdAt=excluded.createdAt, updatedAt=excluded.updatedAt`,
 			c["id"], c["provider"], stringDefault(c["authType"], "oauth"), stringDefault(c["name"], nil),
 			stringDefault(c["email"], nil), c["priority"], boolToInt(c["isActive"]), data,
 			stringDefault(c["createdAt"], nowISO()), stringDefault(c["updatedAt"], nowISO()),
@@ -827,10 +871,16 @@ func (h *DashboardHandler) importDatabase(ctx context.Context, payload map[strin
 			"rpmLimit", "tpmLimit", "concurrencyLimit", "tokenQuota", "queueTimeoutMs",
 			"quotaResetId", "contractExpiresAt")
 		if _, err := tx.Exec(
-			`INSERT OR REPLACE INTO providerNodes(id, type, name, data, createdAt, updatedAt,
+			`INSERT INTO providerNodes(id, type, name, data, createdAt, updatedAt,
 			        rpmLimit, tpmLimit, concurrencyLimit, tokenQuota, queueTimeoutMs, quotaResetId,
 			        contractExpiresAt)
-			 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			 ON CONFLICT(id) DO UPDATE SET type=excluded.type, name=excluded.name, data=excluded.data,
+			 createdAt=excluded.createdAt, updatedAt=excluded.updatedAt,
+			 rpmLimit=excluded.rpmLimit, tpmLimit=excluded.tpmLimit,
+			 concurrencyLimit=excluded.concurrencyLimit, tokenQuota=excluded.tokenQuota,
+			 queueTimeoutMs=excluded.queueTimeoutMs, quotaResetId=excluded.quotaResetId,
+			 contractExpiresAt=excluded.contractExpiresAt`,
 			n["id"], stringDefault(n["type"], nil), stringDefault(n["name"], nil), data,
 			stringDefault(n["createdAt"], nowISO()), stringDefault(n["updatedAt"], nowISO()),
 			intDefault(n["rpmLimit"], 0), intDefault(n["tpmLimit"], 0),
@@ -850,7 +900,9 @@ func (h *DashboardHandler) importDatabase(ctx context.Context, payload map[strin
 		}
 		data := restData(p, "id", "isActive", "testStatus", "createdAt", "updatedAt")
 		if _, err := tx.Exec(
-			`INSERT OR REPLACE INTO proxyPools(id, isActive, testStatus, data, createdAt, updatedAt) VALUES(?, ?, ?, ?, ?, ?)`,
+			`INSERT INTO proxyPools(id, isActive, testStatus, data, createdAt, updatedAt) VALUES(?, ?, ?, ?, ?, ?)
+			 ON CONFLICT(id) DO UPDATE SET isActive=excluded.isActive, testStatus=excluded.testStatus,
+			 data=excluded.data, createdAt=excluded.createdAt, updatedAt=excluded.updatedAt`,
 			p["id"], boolToInt(p["isActive"]), stringDefault(p["testStatus"], "unknown"), data,
 			stringDefault(p["createdAt"], nowISO()), stringDefault(p["updatedAt"], nowISO()),
 		); err != nil {
@@ -869,10 +921,17 @@ func (h *DashboardHandler) importDatabase(ctx context.Context, payload map[strin
 			continue
 		}
 		if _, err := tx.Exec(
-			`INSERT OR REPLACE INTO apiKeys(id, key, name, machineId, isActive, createdAt,
+			`INSERT INTO apiKeys(id, key, name, machineId, isActive, createdAt,
 			        rateLimitRPM, rateLimitTPM, rateLimitConcurrency, tokenQuota, queueTimeoutMs,
 			        limitMicros, limitTokens, budgetPeriod, alertPct, hardCutoff)
-			 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			 ON CONFLICT(id) DO UPDATE SET
+			 key=excluded.key, name=excluded.name, machineId=excluded.machineId, isActive=excluded.isActive,
+			 createdAt=excluded.createdAt, rateLimitRPM=excluded.rateLimitRPM, rateLimitTPM=excluded.rateLimitTPM,
+			 rateLimitConcurrency=excluded.rateLimitConcurrency, tokenQuota=excluded.tokenQuota,
+			 queueTimeoutMs=excluded.queueTimeoutMs, limitMicros=excluded.limitMicros,
+			 limitTokens=excluded.limitTokens, budgetPeriod=excluded.budgetPeriod,
+			 alertPct=excluded.alertPct, hardCutoff=excluded.hardCutoff`,
 			k["id"], k["key"], stringDefault(k["name"], nil), stringDefault(k["machineId"], nil),
 			boolToInt(k["isActive"]), stringDefault(k["createdAt"], nowISO()),
 			// A restored key must come back with the limits it had: a backup
@@ -894,7 +953,8 @@ func (h *DashboardHandler) importDatabase(ctx context.Context, payload map[strin
 		}
 		for _, model := range importAllowlist(k) {
 			if _, err := tx.Exec(
-				`INSERT OR REPLACE INTO api_key_model_access(api_key_id, model, created_at) VALUES(?, ?, ?)`,
+				`INSERT INTO api_key_model_access(api_key_id, model, created_at) VALUES(?, ?, ?)
+				 ON CONFLICT(api_key_id, model) DO UPDATE SET created_at=excluded.created_at`,
 				keyID, model, stringDefault(k["createdAt"], nowISO()),
 			); err != nil {
 				return nil, err
@@ -917,7 +977,9 @@ func (h *DashboardHandler) importDatabase(ctx context.Context, payload map[strin
 			rules = []byte("[]")
 		}
 		if _, err := tx.Exec(
-			`INSERT OR REPLACE INTO combos(id, name, kind, models, matchRules, createdAt, updatedAt) VALUES(?, ?, ?, ?, ?, ?, ?)`,
+			`INSERT INTO combos(id, name, kind, models, matchRules, createdAt, updatedAt) VALUES(?, ?, ?, ?, ?, ?, ?)
+			 ON CONFLICT(id) DO UPDATE SET name=excluded.name, kind=excluded.kind, models=excluded.models,
+			 matchRules=excluded.matchRules, createdAt=excluded.createdAt, updatedAt=excluded.updatedAt`,
 			c["id"], c["name"], stringDefault(c["kind"], nil), string(models), string(rules),
 			stringDefault(c["createdAt"], nowISO()), stringDefault(c["updatedAt"], nowISO()),
 		); err != nil {
@@ -950,6 +1012,7 @@ func (h *DashboardHandler) importDatabase(ctx context.Context, payload map[strin
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
+	h.Repo.InvalidateCustomModelExtraBody()
 	return report, nil
 }
 
@@ -1046,7 +1109,7 @@ func writeKVPayload(tx *sql.Tx, scope string, value any, keyed bool) error {
 				continue
 			}
 			if _, err := tx.Exec(
-				`INSERT OR REPLACE INTO kv(scope, key, value) VALUES(?, ?, ?)`, scope, k, string(b),
+				`INSERT INTO kv(scope, key, value) VALUES(?, ?, ?) ON CONFLICT(scope, key) DO UPDATE SET value = excluded.value`, scope, k, string(b),
 			); err != nil {
 				return err
 			}
@@ -1070,7 +1133,7 @@ func writeKVPayload(tx *sql.Tx, scope string, value any, keyed bool) error {
 			continue
 		}
 		if _, err := tx.Exec(
-			`INSERT OR REPLACE INTO kv(scope, key, value) VALUES(?, ?, ?)`, scope, key, string(b),
+			`INSERT INTO kv(scope, key, value) VALUES(?, ?, ?) ON CONFLICT(scope, key) DO UPDATE SET value = excluded.value`, scope, key, string(b),
 		); err != nil {
 			return err
 		}

@@ -46,6 +46,41 @@ Some feature issues in this repo are not parity requests against `decolua/9route
 5. **Provider IDs are not portable verbatim.** OmniRoute has its own catalog. Map to `9router-go` provider IDs and obey §3 (strict provider isolation — no cross-provider aliasing or model hijacking).
 6. **Preserve upstream error semantics.** OmniRoute surfaces typed error classes with explicit status codes (e.g. `409 no_credit`); port that distinction rather than collapsing every upstream failure into one generic error.
 
+### Secondary Reference: 9router-pro (source of operator-facing features)
+
+Some feature issues here are sourced from **9Router Pro**, a community edition of
+the same upstream gateway. Cite it by file path or by its release tag.
+
+- **Reference Repository**: `https://github.com/giienew/9router-pro` — a fork of
+  `decolua/9router` published as `v<upstream>-pro.<n>` tags. It is a *sibling*
+  edition, not this repo's upstream: its dashboard is still React/Next.js, and
+  its `open-sse/` tree is the vendored upstream one.
+- **Scope of the authorisation, deliberately narrow.** Pro is a legitimate
+  reference for **operator-facing behaviour** — a policy, a guard rail, a
+  per-entity control an operator can see and change. It is **not** a reference
+  for wire-protocol parity (§1 still governs `/v1/*` and `/api/*` contracts), and
+  it is not authority to port its UI. Only the behaviour is ported; the
+  dashboard here stays the Svelte 5 one this project already has.
+- **Numbers are not self-justifying.** A Pro default (a cooldown, a threshold, a
+  cycle count) must be stated in the `.changes/` fragment as coming from Pro,
+  with the tag it came from, and the fragment must not imply upstream parity for
+  it. If a merged `decolua/9router` commit carries the same behaviour, cite that
+  instead — Pro is the fallback when upstream has none.
+
+**9router-pro Porting Protocol**
+1. **Read the cited source, never from memory.** Clone or fetch the tag named in
+   the issue (`git clone --depth 50 https://github.com/giienew/9router-pro`) and
+   read the actual file; a Pro changelog line is a summary, not a spec.
+2. **Port the behaviour, not the UI.** A Pro dashboard card becomes the
+   equivalent surface in `web/src/components/`, built from the design tokens in
+   §6.C — never a transliteration of its React component.
+3. **Keep provider isolation (§3).** Pro's catalog and its provider ids are its
+   own; map to this repo's ids and never cross-alias a model between providers.
+4. **A Pro-only feature is not upstream parity.** Say so in the fragment, and do
+   not list it on the parity page as an upstream match.
+5. **License check before porting.** Pro is MIT over `decolua/9router`'s MIT; keep
+   the upstream attribution that `README.md`'s Credits section carries.
+
 ### Secondary Reference: magpie / magpie-community plugins (Qoder wire contract)
 
 For **Qoder (`qoder`, `qoder-cn`) work only**, `yetone/magpie` and its community
@@ -250,6 +285,20 @@ The gateway is expected to serve from a **1 vCPU box with a small memory ceiling
 - **Bound everything that grows.** A cache needs a size or a TTL, per-connection state needs a lifetime, and a goroutine per request needs a reason to exist. An unbounded map keyed by a client-supplied value is a memory leak with a schedule.
 - **Take the smaller mechanism when both meet the requirement** — a slice over a map, a counter over a histogram, `json.RawMessage` over `map[string]any` on a hot path. When the heavier one is genuinely needed, say which requirement needs it.
 
+### H. Dual-Engine Database Compatibility (STRICTLY MANDATORY)
+
+SQLite is the zero-config default; PostgreSQL is an opt-in backend selected by
+a `postgres://` / `postgresql://` `DATABASE_URL` and driven through the same
+`database/sql` API. They are **one logical schema**, so every schema or query
+change must hold on both engines.
+
+- **A new table, column, index, or constraint must land on both engines in the same PR.** The SQLite declarations live in `coreSchema()` and `keiRouterTables` (`internal/db/schema.go`); the PG declarations live in `postgresTables` (`internal/db/schema_postgres.go`). Adding to only one side is a blocker, not a follow-up: the engine missing the table/column fails at runtime while the other passes CI. Prefer one canonical declaration rendered per engine; if a PR keeps two lists, it must add a parity test comparing table names and column names (case-insensitive) and failing on drift. `portable_sql_test.go` only rejects forbidden SQL constructs; it is **not** a parity gate.
+- **Type mapping is explicit and travels with the schema change**: `INTEGER PRIMARY KEY AUTOINCREMENT` → `BIGINT GENERATED ALWAYS AS IDENTITY`, 0/1 `INTEGER` flags → `BOOLEAN`, `BLOB` → `BYTEA`, timestamps stay `TEXT` in v1. A new type, generated column, or engine-specific constraint needs a declared mapping on both sides plus a note in the `.changes/` fragment (§7.6).
+- **Keep query text engine-neutral.** `?` placeholders are translated centrally by the pgx rebind connector; never hand-rebind at call sites. SQLite-only functions (`json_extract`, `json_set`, `json_valid`, `json()`, `json_array`, `datetime('now')`) need either a PG compatibility function with the **same name and semantics** or an explicit engine guard. `PRAGMA` and other maintenance statements cannot be shimmed — guard them with `engineOf(db)` / `CurrentEngine()` or use the PG equivalent (`ANALYZE`, `pg_total_relation_size`).
+- **A shim is done only when it is proven equal.** Add differential tests that run the exact production expressions on SQLite and PG16 and compare values, including JSON array paths (`$.a[0].b`), JSON `null` vs SQL `NULL`, type coercion, and reserved keywords. Quote reserved identifiers in `CREATE FUNCTION` (`"json_array"`); unquoted calls still resolve after that. Green SQLite-only CI is not evidence for the PG path.
+- **CI must exercise PG, not just build it.** Any PR touching `internal/db` or `internal/dbmigrate` must pass a PG16 smoke job: boot with `DATABASE_URL`, run schema bootstrap, execute the shim expressions used in production, and complete an export/import round-trip. The SQLite suite staying green does not satisfy this.
+- **Reviewers:** before approving, verify both schema lists, the parity test, and the PG smoke result. A missing side, a missing differential test, or a missing PG smoke job is a blocker.
+
 ---
 
 ## 5. Idiomatic Go Unit Testing Convention (`testing.T`)
@@ -319,6 +368,10 @@ Use `net/http/httptest` (`httptest.NewRecorder()`, `httptest.NewRequest()`, and 
    - Tag live/upstream-dependent network tests clearly (e.g. `live_e2e_test.go` or guard with env checks) so that standard unit tests pass completely offline.
 4. **Deterministic & Isolated**:
    - Tests must clean up temporary database files or use in-memory SQLite (`:memory:`) where applicable.
+5. **An existing assertion is a contract; rewriting it to match the new code is not verification.**
+   - When a PR removes or changes an assertion in an existing test, it is changing a contract the old test pinned. That is only acceptable when the PR **states which contract changed and why**, with a source of truth (an upstream merged commit, a cited issue, or a live reproduction that disproves the old expectation). A PR body that says "tests updated" is not a justification.
+   - A test that only asserts the *new* behaviour is a recording of the new behaviour, not proof that the old behaviour was correct. Keep a failing-on-base check for the regression whenever a prior contract is replaced: before the fix, the new assertion must fail; after it, it must pass. Show both in the PR.
+   - Deleting a test that asserted a still-valid contract is a regression hidden behind a green suite. Reviewers must ask why the old expectation was wrong, not accept "the behavior changed". `TestApplyOpenAIKeepsAuto` → `TestApplyOpenAIResolvesAutoToHigh` in PR #1106 is the acceptable shape: upstream PR #5603 was cited as the reason the literal `auto` was the bug.
 
 ### D. Feature Integration Tests (`internal/integration`, `integration` build tag)
 
@@ -535,6 +588,20 @@ The `Connecting to 9router-go Localhost Gateway (:20130)...` spinner is a **full
 - It is a symptom, not a diagnosis. The message names the gateway, so an operator blames the gateway — when the cause was the browser's download. Do not "fix" a slow dashboard by making the spinner more informative; measure where the time goes first.
 
 The screen stays for as long as the boot requests take, and the boot requests are `Promise.all`-ed, so it is bounded by the slowest one — but only once the *bundle* has loaded. The bundle is the long pole.
+
+---
+
+### H. Live UI Regression Gate (`web/e2e/` — MANDATORY for behaviour changes)
+
+A change to what the dashboard **shows, copies, submits, or names** is not verified by a unit test, a screenshot of one state, or a green type-check. Those gates read source or assert a helper; they never render the component in a browser. The regression this rule exists for shipped in PR #1259 (`929acc66`): `copyModelId()` was switched to a helper that returned the raw provider id for every registered provider, so the button produced `opencode/<model>` where the gateway serves `oc/<model>`. `bun test src scripts` stayed green, the ratchet stayed green, the PR carried screenshots — of a *different* part of the same page. Only a live browser could have caught it.
+
+1. **Any PR that changes a user-visible string, a value handed to the clipboard, a form submission, or the rendering of a list item MUST add or update a test in `web/e2e/`** that drives the real gateway binary in Chromium (`startDashboard` in `web/e2e/harness.ts`) and asserts the observable result — the rendered text, the clipboard contents, the submitted request. A source-scanning unit test (`iconGlyphText.test.ts`, `providerDisplayPrefix.test.ts`) is a useful fast companion, never the gate itself.
+2. **Prove the test fails on the base.** Before the fix, revert only the line(s) under change in a scratch worktree, rebuild the bundle and binary, and run the new e2e test: it must fail. Then restore the fix and show it pass. Both results belong in the PR body. A newly added test that passes on base proves nothing about the change.
+3. **Screenshots must capture the element that changed**, not just the surrounding view. Capture before and after from the same route and viewport, element-scoped where possible (`Page.captureScreenshot` with a clip around the changed element), and attach both to the PR. A screenshot of a sibling component does not discharge this rule.
+4. **Keep the display value and the storage key separate.** Upstream holds them in two variables (`providerDisplayAlias` for what the operator sees and copies, `providerStorageAlias` for the key rows are saved under — `providers/[id]/page.js:194-219`). Conflating them is what made the copy button emit an unroutable id. When a PR touches either alias, the e2e test must assert the copied value resolves through the gateway's alias map, not just that it "looks right" on screen.
+5. **A changed unit test is a question, not an answer.** Reviewers must ask why an old expectation was removed before approving; see §5.C.5. Green CI after a test edit is not evidence that the behaviour stayed correct.
+
+Run the suite with `cd web && bun run e2e` (needs a built `9router-go` at the repo root). CI runs it in the `test` job on every PR.
 
 ---
 

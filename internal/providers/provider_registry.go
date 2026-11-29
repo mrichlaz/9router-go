@@ -9,9 +9,23 @@ package providers
 
 // ProviderMeta is the display metadata for one provider.
 type ProviderMeta struct {
-	ID          string   `json:"id"`
-	Name        string   `json:"name"`
-	Alias       string   `json:"alias,omitempty"`
+	ID   string `json:"id"`
+	Name string `json:"name"`
+	// Alias is the provider's upstream alias (the registry entry's
+	// `uiAlias || alias`).
+	Alias string `json:"alias,omitempty"`
+	// ModelPrefix is the prefix this provider's model ids are PUBLISHED
+	// under — what /v1/models serves and what a client pastes. It is
+	// GetProviderAlias(id), which for most providers is the alias but not
+	// for all: `freebuff` publishes as "freebuff" while its upstream alias
+	// is "fb", and `sumopod` publishes as "sp" while its upstream alias is
+	// "sumopod".
+	//
+	// The dashboard's copy button used the provider id, so it handed out
+	// "opencode/<model>" where the gateway serves "oc/<model>" — an id the
+	// router does not resolve. The published prefix is the only value that
+	// is guaranteed to round-trip.
+	ModelPrefix string   `json:"modelPrefix,omitempty"`
 	Category    Category `json:"category"`
 	AuthType    string   `json:"authType"`
 	Color       string   `json:"color,omitempty"`
@@ -477,7 +491,10 @@ var ProviderRegistry = map[string]ProviderMeta{
 		Icon:         "psychology_alt",
 		ServiceKinds: []string{"llm"},
 		Website:      "https://kiro.dev",
-		Notice:       &Notice{SignupURL: "https://kiro.dev"},
+		Notice: &Notice{
+			Text:      "Risk Notice: This provider drives AWS CodeWhisperer by presenting itself as the Kiro IDE client, and speaks for a personal or corporate Kiro session that is not officially licensed for proxy gateways. Account, quota or seat access may be restricted or suspended by your AWS organization or by Kiro. Use at your own risk.",
+			SignupURL: "https://kiro.dev",
+		},
 	},
 	"mimo-free": {
 		ID:            "mimo-free",
@@ -834,6 +851,29 @@ var ProviderRegistry = map[string]ProviderMeta{
 		ServiceKinds: []string{"llm"},
 		Website:      "https://www.alibabacloud.com/campaign/ai-landing-page-token",
 		Notice:       &Notice{APIKeyURL: "https://modelstudio.console.alibabacloud.com/?apiKey=1"},
+	},
+	"qwencloud": {
+		ID:           "qwencloud",
+		Name:         "QwenCloud",
+		Alias:        "qwencloud",
+		Category:     CategoryAPIKey,
+		Color:        "#8B3DFE",
+		Icon:         "cloud",
+		ServiceKinds: []string{"llm"},
+		Website:      "https://www.qwencloud.com",
+		Notice:       &Notice{APIKeyURL: "https://home.qwencloud.com/api-keys"},
+	},
+	"autoclaw": {
+		ID:           "autoclaw",
+		Name:         "Autoclaw",
+		Alias:        "au",
+		Category:     CategoryOAuth,
+		Color:        "#8B3DFE",
+		Icon:         "cloud",
+		AuthModes:    []string{"oauth"},
+		ServiceKinds: []string{"llm"},
+		Website:      "https://autoclaw.z.ai",
+		Notice:       &Notice{Text: "Sign in with your Z.ai account to use AutoClaw (GLM models) via its native desktop protocol. The access token is rotated on demand (lazily, on the request path).", SignupURL: "https://autoclaw.z.ai"},
 	},
 	"anthropic": {
 		ID:            "anthropic",

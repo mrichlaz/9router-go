@@ -1,25 +1,15 @@
 <script lang="ts">
   import { onMount } from 'svelte'
   import {
-    AlertCircle,
     Check,
-    Code2,
     Copy,
     ExternalLink,
-    FolderKanban,
-    HelpCircle,
     Key,
-    Layers,
-    Loader2,
     RefreshCw,
     Search,
-    Shield,
     Terminal,
-    Wrench,
-    X,
-    Zap
+    X
   } from 'lucide-svelte'
-  import Card from '../lib/ui/Card.svelte'
   import { copyToClipboard } from '../lib/clipboard'
   import { api, type APIKey } from '../api/client'
   import HermesToolCard from './cli-tools/HermesToolCard.svelte'
@@ -31,8 +21,7 @@
   }
 
   let {
-    apiKeys = [],
-    onRefresh
+    apiKeys = []
   }: Props = $props()
 
   let statuses = $state<Record<string, { installed?: boolean; version?: string | null; has9Router?: boolean } | null>>({})
@@ -60,6 +49,7 @@
     'crush',
     'kilo',
     'cline',
+    'pi',
   ])
   onMount(() => {
     if (typeof window !== 'undefined') {
@@ -99,7 +89,7 @@
     defaultKey?: string
   }
 
-  let toolsCatalog: ToolItem[] = $derived.by(() => [
+  let toolsCatalog = $derived.by((): ToolItem[] => [
     {
       id: 'claude',
       name: 'Claude Code',
@@ -448,7 +438,7 @@
       image: '/providers/pi.png',
       color: '#111827',
       description: 'pi coding agent — point ~/.pi/agent/models.json at the 9router-go gateway',
-      configType: 'guide',
+      configType: 'settings',
       instructions: [
         `Add a 9router-go provider to ~/.pi/agent/models.json (Windows: %USERPROFILE%\\.pi\\agent\\models.json):`,
         `{"providers":{"9router":{"baseUrl":"${localOrigin}/v1","api":"openai-completions","apiKey":"${snippetApiKey}","models":[{"id":"kr/claude-sonnet-4.5","name":"9router kr/claude-sonnet-4.5","reasoning":true,"contextWindow":200000,"maxTokens":64000}]}}}`,
@@ -757,7 +747,12 @@
 <!-- MODAL: Tool Configuration Detail -->
 {#if selectedTool}
   {@const status = getToolStatus(selectedTool.id)}
-  <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-4">
+  <div
+    class="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-4"
+    onclick={(e) => {
+      if (e.target === e.currentTarget) selectedTool = null
+    }}
+  >
     <div class="w-full max-w-xl p-6 rounded-2xl bg-surface border border-border shadow-2xl space-y-5">
       <!-- Modal Header -->
       <div class="flex items-start justify-between pb-3 border-b border-border">

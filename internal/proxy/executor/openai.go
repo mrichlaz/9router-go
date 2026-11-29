@@ -3,6 +3,7 @@ package executor
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -114,23 +115,35 @@ func renameMaxTokensBody(body []byte) []byte {
 // than this, so a client budget above it is folded down before dispatch.
 const volcengineArkGLM5OutputCeiling = 4096
 
-// clampVolcengineArkGLM5OutputTokens folds a GLM-5 output budget above the
-// Ark ceiling down to the model's capability ceiling (capped at Ark's 4096).
-// A budget at or below the ceiling, a request that sets no budget, and every
-// non-GLM-5 model are left byte-identical. All three output-budget spellings
-// are clamped: max_tokens, max_completion_tokens and max_output_tokens.
-func clampVolcengineArkGLM5OutputTokens(provider string, body []byte) []byte {
+// volcengineArkKimiOutputCeiling is Volcengine Ark's output-token ceiling for
+// the Kimi family. Mirrors upstream paramSupport.js: the Kimi-K2.7-Code
+// catalogue advertises maxOutput 262144, but Ark caps the family at 32768 and
+// answers 400 "integer above maximum value, expected <= 32768" for a larger
+// budget. clampToModelMaxOutput alone leaves it uncapped precisely because the
+// advertised ceiling is far above the endpoint's, so the endpoint cap is
+// pinned here and min() with the model ceiling still applies when a variant
+// declares something lower.
+const volcengineArkKimiOutputCeiling = 32768
+
+// clampVolcengineArkOutputTokens folds an output budget above the Ark endpoint
+// ceiling down to it, for the two model families Ark caps below their
+// advertised maxOutput: GLM-5 (4096) and Kimi (32768). A budget at or below the
+// ceiling, a request that sets no budget, and every other model are left
+// byte-identical. All three output-budget spellings are clamped: max_tokens,
+// max_completion_tokens and max_output_tokens.
+func clampVolcengineArkOutputTokens(provider string, body []byte) []byte {
 	var m map[string]any
 	if err := json.Unmarshal(body, &m); err != nil {
 		return body
 	}
 	model, _ := m["model"].(string)
-	if !isVolcengineArkGLM5Model(model) {
+	ceiling, ok := volcengineArkOutputCeilingFor(model)
+	if !ok {
 		return body
 	}
-	// Ark's GLM-5 output ceiling, further bounded by the model's declared
-	// maxOutput from the capability registry when one is specified.
-	maxOutputCap := volcengineArkGLM5OutputCeiling
+	// The endpoint ceiling, further bounded by the model's declared maxOutput
+	// from the capability registry when that is lower.
+	maxOutputCap := ceiling
 	if maxOutput := providers.GetCapabilitiesForModel(provider, model).MaxOutput; maxOutput > 0 && maxOutput < maxOutputCap {
 		maxOutputCap = maxOutput
 	}
@@ -157,12 +170,23 @@ func clampVolcengineArkGLM5OutputTokens(provider string, body []byte) []byte {
 	return out
 }
 
-// isVolcengineArkGLM5Model reports whether a model id is a GLM-5 model whose
-// output is capped at the Ark ceiling: any model id containing 'glm-5'
-// (case-insensitive), e.g. bare glm-5*, GLM-5.1, glm-5-turbo,
-// zai-org/GLM-5.2, or a Doubao-family id carrying the glm-5 qualifier.
-func isVolcengineArkGLM5Model(model string) bool {
-	return strings.Contains(strings.ToLower(model), "glm-5")
+// volcengineArkOutputCeilingFor returns the Ark endpoint output ceiling for a
+// model, and whether the model has one at all.
+//
+// Matching is by family substring, which is what makes a new variant land
+// without an edit here: "Kimi-K2.6", "kimi-k2.7-code" and a Doubao id carrying
+// the qualifier all match. A model in neither capped family is left alone,
+// because Ark's other models accept their advertised maxOutput.
+func volcengineArkOutputCeilingFor(model string) (int, bool) {
+	lower := strings.ToLower(model)
+	switch {
+	case strings.Contains(lower, "glm-5"):
+		return volcengineArkGLM5OutputCeiling, true
+	case strings.Contains(lower, "kimi"):
+		return volcengineArkKimiOutputCeiling, true
+	default:
+		return 0, false
+	}
 }
 
 // DowngradeJsonSchemaToJSONObject downgrades response_format from "json_schema"
@@ -276,8 +300,30 @@ func isGroqGPTOSSModel(model string) bool {
 	return strings.Contains(lower, "gpt-oss")
 }
 
+// applyToolNameAlias rewrites req.Body to alias tool names that violate the
+// upstream's function-name constraint (over 64 chars, or carrying a char
+// outside [A-Za-z0-9_-]) for the providers that enforce it, and returns the
+// fitted body and map for response restoration. If the provider does not
+// enforce the limit or no name violates it, req.Body is unchanged and a nil map
+// is returned. translator.UsesToolNameHash is the single source of truth for
+// which providers that is (openai, azure, azure-openai, azure-ai).
+func applyToolNameAlias(req *Request) ([]byte, map[string]string) {
+	if !translator.UsesToolNameHash(req.Provider) {
+		return req.Body, nil
+	}
+	return translator.FitToolNamesForProvider(req.Body, req.Provider)
+}
+
 // ForwardOpenAI sends an OpenAI-format request and writes the response.
 func ForwardOpenAI(w http.ResponseWriter, req *Request) error {
+	// Alias tool names the upstream would reject (over 64 chars, or carrying a
+	// char outside [A-Za-z0-9_-]). OmniRoute #20258 spec:
+	// `${safePrefix}_${sha256(name)[:12]}`.
+	fittedBody, toolNameMap := applyToolNameAlias(req)
+	if len(toolNameMap) > 0 {
+		req.Body = fittedBody
+		req.ToolNameMap = mergeToolNameMaps(req.ToolNameMap, toolNameMap)
+	}
 	// Provider-scoped param rules from upstream paramSupport strip unsupported
 	// params on the outgoing body (executors/default.js:91). The openai rule
 	// renames max_tokens because current OpenAI models answer 400 "Use
@@ -292,13 +338,42 @@ func ForwardOpenAI(w http.ResponseWriter, req *Request) error {
 		req.Body = normalizeGroqGPTOSSRequest(req.Body)
 	}
 	if req.Provider == "volcengine-ark" {
-		// Volcengine Ark answers HTTP 400 when a GLM-5 model is asked for more
-		// than its output-token ceiling, so a client budget above it is folded
-		// down before the request leaves the upstream. The ceiling is the model's
-		// declared maxOutput from the capability registry, capped at Ark's 4096.
-		req.Body = clampVolcengineArkGLM5OutputTokens(req.Provider, req.Body)
+		// Volcengine Ark answers HTTP 400 when a GLM-5 or Kimi model is asked
+		// for more than its endpoint ceiling (4096 and 32768 respectively), so
+		// a client budget above it is folded down before the request leaves the
+		// upstream. The ceiling is further bounded by the model's declared
+		// maxOutput from the capability registry when that is lower.
+		req.Body = clampVolcengineArkOutputTokens(req.Provider, req.Body)
 	}
-	resp, err := proxy.ForwardOpenAI(req.Ctx, req.Client, req.Config, req.APIKey, req.Body, req.IsStream)
+	body := req.Body
+	if isMistralVibeRequest(req) {
+		// ForwardMistral normally does this before calling us; the guard keeps
+		// direct callers (tests and internal relays) on the same wire contract.
+		body = normalizeMistralVibeRequest(body)
+		if req.OnUpstreamError == nil {
+			req.OnUpstreamError = func(status int, detail []byte) ([]byte, bool) {
+				if status != http.StatusBadRequest && status != http.StatusUnprocessableEntity {
+					return nil, false
+				}
+				return snapMistralVibeReasoningEffort(body, detail)
+			}
+		}
+	}
+	// The response body is transferred to bodyCloser below, not leaked here.
+	resp, err := proxy.ForwardOpenAI(req.Ctx, req.Client, req.Config, req.APIKey, body, req.IsStream) //nolint:bodyclose
+	if err != nil && req.OnUpstreamError != nil {
+		// Non-2xx answers arrive as a typed UpstreamError with the body already
+		// captured. A provider-scoped hook may repair a fixable param; replay
+		// at most once, then fall through to the original error.
+		var upstreamErr *proxy.UpstreamError
+		if errors.As(err, &upstreamErr) {
+			if rewritten, ok := req.OnUpstreamError(upstreamErr.StatusCode, upstreamErr.Body); ok {
+				req.OnUpstreamError = nil
+				body = rewritten
+				resp, err = proxy.ForwardOpenAI(req.Ctx, req.Client, req.Config, req.APIKey, body, req.IsStream) //nolint:bodyclose
+			}
+		}
+	}
 	if err != nil {
 		return fmt.Errorf("ForwardOpenAI upstream: %w", err)
 	}
@@ -341,6 +416,11 @@ func ForwardOpenAI(w http.ResponseWriter, req *Request) error {
 				if rerr != nil {
 					return fmt.Errorf("read upstream body: %w", rerr)
 				}
+				if isMistralVibeRequest(req) {
+					full := append(head, rest...)
+					full = normalizeMistralVibeCompletion(full)
+					return jsonResponse(req.Ctx, w, bytes.NewReader(full), req.TranslateResp, req.ResponseBuf)
+				}
 				return jsonResponse(req.Ctx, w, bytes.NewReader(append(head, rest...)), req.TranslateResp, req.ResponseBuf)
 			}
 		}
@@ -366,6 +446,14 @@ func ForwardOpenAI(w http.ResponseWriter, req *Request) error {
 		decloaked := DecloakClaudeResponseBody(raw, req.ToolNameMap)
 		return jsonResponse(req.Ctx, w, bytes.NewReader(decloaked), req.TranslateResp, req.ResponseBuf)
 	}
+	if isMistralVibeRequest(req) {
+		raw, rerr := io.ReadAll(io.LimitReader(resp.Body, constants.MaxUpstreamBodyBytes))
+		if rerr != nil {
+			return fmt.Errorf("read upstream body: %w", rerr)
+		}
+		raw = normalizeMistralVibeCompletion(raw)
+		return jsonResponse(req.Ctx, w, bytes.NewReader(raw), req.TranslateResp, req.ResponseBuf)
+	}
 	return jsonResponse(req.Ctx, w, resp.Body, req.TranslateResp, req.ResponseBuf)
 }
 
@@ -378,6 +466,7 @@ func execSSEStream(w http.ResponseWriter, upstream io.Reader, req *Request) erro
 		W: w, Upstream: upstream, Translate: req.TranslateResp, StartTime: startTime,
 		TTFT: req.TTFT, Buf: req.ResponseBuf, Ctx: req.Ctx, ToolNameMap: req.ToolNameMap,
 		LiftReasoningAliases: req.LiftReasoningAliases,
+		MistralVibe:          isMistralVibeRequest(req),
 	})
 }
 
@@ -403,6 +492,9 @@ type sseStreamOpts struct {
 	// LiftReasoningAliases patches passthrough deltas to expose alias-shaped
 	// thinking as reasoning_content (opencode quirk).
 	LiftReasoningAliases bool
+	// MistralVibe enables GLM content-part normalization and tool-call finish
+	// repair on the /v1/chat/completions wire.
+	MistralVibe bool
 }
 
 // sseStream pipes SSE chunks to client with optional format translation.
@@ -419,6 +511,11 @@ func sseStream(o sseStreamOpts) error {
 	// because translateResponse describes a Claude client, which a Responses
 	// client never sets.
 	if translator.NeedsResponsesBridge(ctx) {
+		if o.MistralVibe {
+			o.Upstream = &mistralVibeSSEPatchReader{
+				src: o.Upstream, patcher: &mistralVibeStreamPatcher{},
+			}
+		}
 		return streamChatToResponses(o)
 	}
 
@@ -508,6 +605,9 @@ func sseStream(o sseStreamOpts) error {
 		// the  closing tag can be split across chunk boundaries.
 		composerDecoder := &composerThinkingDecoder{}
 		patchers = append(patchers, composerDecoder.Process)
+		if o.MistralVibe {
+			patchers = append(patchers, (&mistralVibeStreamPatcher{}).Process)
+		}
 		var streamUsage *translator.OpenAIUsage
 		return proxy.SSECopy(hw, upstream, flusher, func(chunk []byte) {
 			markTTFT(&Request{TTFT: ttft, StartTime: startTime}, startTime)

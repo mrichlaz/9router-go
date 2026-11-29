@@ -12,6 +12,7 @@
     type CodexResetCredit,
     type ConnectionUsageResponse,
     type GLMResetCard,
+    type MiniMaxCheckinResult,
     type ProviderConnection,
   } from '../api/client'
   import {
@@ -20,6 +21,7 @@
     getResetCreditWindowTitle,
     newResetCreditIdempotencyKey,
   } from '../lib/codexResetCredit'
+  import { formatPlanExpiry, getPlanBadge, planLabel } from '../lib/planBadge'
   import { PROVIDER_CATALOG } from '../lib/providers'
   import { copyToClipboard } from '../lib/clipboard'
   import { emailPrivacy, formatEmailLabel } from '../lib/privacy'
@@ -100,9 +102,11 @@
   let quotaData = $state<Record<string, QuotaEntry>>({})
   let quotaLoading = $state<Record<string, boolean>>({})
   let quotaErrors = $state<Record<string, string>>({})
+  // MiniMax Code daily check-in: last outcome per account + per-row busy flag.
+  let minimaxCheckins = $state<Record<string, MiniMaxCheckinResult>>({})
+  let minimaxCheckinBusy = $state<Record<string, boolean>>({})
   let autoRefresh = $state(true)
   let hasHydratedAutoRefresh = $state(false)
-  let lastUpdated = $state<Date | null>(null)
   let refreshingAll = $state(false)
   let countdown = $state(60)
   let connectionsLoading = $state(true)
@@ -262,7 +266,6 @@
       },
       onComplete: () => {
         if (quotaCycleController === controller) quotaCycleController = null
-        lastUpdated = new Date()
         refreshingAll = false
       },
     })
@@ -321,6 +324,14 @@
     return null
   }
 
+  // planBadgeOf reads the plan block off one connection's usage response. The
+  // tier and, where the provider reports one, its end date are not quota
+  // windows, so they are drawn as a badge in the card header rather than as a
+  // row in the table. Only Codex carries an expiry: Anthropic's OAuth profile
+  // reports the seat and never when it lapses.
+  function planBadgeOf(connectionId: string) {
+    return getPlanBadge(quotaData[connectionId]?.raw)
+  }
   function getCodexResetCreditCount(quota?: QuotaEntry): number {
     const value = (quota?.raw as { resetCredits?: { availableCount?: unknown } } | undefined)?.resetCredits?.availableCount
     const count = typeof value === 'number' ? value : Number(value)
@@ -634,7 +645,7 @@
   }
 
   function isActiveConn(conn: ProviderConnection): boolean {
-    return conn.isActive === 1 || conn.isActive === true
+    return conn.isActive === 1
   }
 
   function getConnectionLabel(conn: ProviderConnectionLike): string | null {
@@ -713,7 +724,44 @@
 
   async function refreshProvider(connectionId: string, provider: string): Promise<void> {
     await fetchQuota(connectionId, provider, { force: true })
-    lastUpdated = new Date()
+  }
+
+  // MiniMax Code daily check-in (magpie's /checkin). The background loop claims
+  // every 30 minutes when enabled; this reads the last outcome and lets the
+  // operator claim one account right away.
+  async function loadMiniMaxCheckins(): Promise<void> {
+    try {
+      const res = await api.getMiniMaxCheckins()
+      minimaxCheckins = res.checkins || {}
+    } catch {
+      // The ledger is best-effort; a missing file just means no outcome yet.
+    }
+  }
+
+  async function checkInMiniMaxNow(conn: ProviderConnection): Promise<void> {
+    if (minimaxCheckinBusy[conn.id]) return
+    minimaxCheckinBusy = { ...minimaxCheckinBusy, [conn.id]: true }
+    try {
+      const result = await api.miniMaxCheckinNow(conn.id)
+      minimaxCheckins = { ...minimaxCheckins, [conn.id]: result }
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err)
+      minimaxCheckins = {
+        ...minimaxCheckins,
+        [conn.id]: {
+          outcome: 'failed',
+          credit: 0,
+          streak: 0,
+          message,
+          provider: conn.provider,
+          account: conn.name || conn.email || conn.id,
+          accountId: conn.id,
+          checkedAt: new Date().toISOString(),
+        },
+      }
+    } finally {
+      minimaxCheckinBusy = { ...minimaxCheckinBusy, [conn.id]: false }
+    }
   }
 
   async function refreshAll(force = false): Promise<void> {
@@ -868,12 +916,12 @@
   // ─── Derived ───────────────────────────────────────────────────────────────
   let sortedConnections = $derived.by<ProviderConnection[]>(() =>
     sortVisibleConnections(
-      connections as ProviderConnectionLike[],
+      connections,
       quotaData,
       expiringFirst,
       providerFilter,
       quotaSortMode,
-    ) as ProviderConnection[],
+    ),
   )
 
   // Group the sorted rows by provider so the tracker reads as collapsible
@@ -1029,6 +1077,7 @@
       connectionsLoading = false
       initialLoadDone = true
       await fetchQuotasFor(visibleConnections, visibleConnections)
+      void loadMiniMaxCheckins()
     })()
 
     // Pause auto-refresh when tab hidden (Page Visibility API)
@@ -1377,6 +1426,34 @@
                   {#if getConnectionSecondaryLabel(conn)}
                     <p class="truncate text-[11px] text-text-muted/80">{formatEmailLabel(getConnectionSecondaryLabel(conn), $emailPrivacy)}</p>
                   {/if}
+                  {#if conn.provider === 'codex' || conn.provider === 'claude'}
+                    {@const badge = planBadgeOf(conn.id)}
+                    {@const tierLabel = planLabel(badge?.plan)}
+                    {@const expiry = formatPlanExpiry(badge?.expiresAt)}
+                    {#if tierLabel || expiry.absolute}
+                      <p
+                        data-plan-badge
+                        class="mt-0.5 flex flex-wrap items-center gap-x-1.5 text-[11px] text-text-muted/80"
+                      >
+                        {#if tierLabel}
+                          <span
+                            class="rounded-full bg-violet-500/10 px-2 py-0.5 text-[10px] font-semibold text-violet-600 dark:text-violet-300"
+                            title="Plan tier"
+                          >
+                            {tierLabel}
+                          </span>
+                        {/if}
+                        {#if expiry.absolute}
+                          <span title={expiry.expired ? 'This plan has ended' : 'Plan end date'}>
+                            {expiry.expired ? 'Ended' : 'Renews by'} {expiry.absolute}
+                            {#if expiry.relative}
+                              <span class="text-text-muted/60">· in {expiry.relative}</span>
+                            {/if}
+                          </span>
+                        {/if}
+                      </p>
+                    {/if}
+                  {/if}
                   {#if conn.provider === 'kiro'}
                     <div class="mt-1 flex flex-wrap items-center gap-1">
                       <span class="rounded-full bg-brand-500/10 px-2 py-0.5 text-[10px] font-semibold text-brand-600 dark:text-brand-300">
@@ -1452,6 +1529,35 @@
                   >
                     <span class="material-symbols-outlined text-[15px]">restart_alt</span>
                     <span>{resetCardCount}</span>
+                  </button>
+                {/if}
+
+                {#if (conn.provider === 'minimax-code' || conn.provider === 'minimax-code-global') && conn.authType === 'oauth'}
+                  {@const ci = minimaxCheckins[conn.id]}
+                  {@const ciBusy = minimaxCheckinBusy[conn.id] === true}
+                  {@const ciLabel = ci
+                    ? ci.outcome === 'claimed' || ci.outcome === 'done'
+                      ? `+${ci.credit}`
+                      : ci.outcome
+                    : 'Check in'}
+                  <button
+                    type="button"
+                    disabled={isLoading || rowBusy || ciBusy}
+                    onclick={() => checkInMiniMaxNow(conn)}
+                    aria-label="MiniMax Code daily check-in"
+                    title={ci
+                      ? `Daily check-in: ${ci.outcome}${ci.streak ? `, streak ${ci.streak}` : ''}${ci.message ? ` — ${ci.message}` : ''}`
+                      : "Claim today's MiniMax Code check-in"}
+                    class="flex h-11 sm:h-8 min-w-10 items-center justify-center gap-1 rounded-lg border px-2 text-[11px] font-medium tabular-nums transition-colors disabled:cursor-not-allowed disabled:opacity-60 {ci && (ci.outcome === 'claimed' || ci.outcome === 'done')
+                      ? 'border-primary/30 bg-primary/5 text-primary hover:bg-primary/10'
+                      : ci && ci.outcome === 'failed'
+                        ? 'border-red-500/30 bg-red-500/5 text-red-600 dark:text-red-400'
+                        : 'border-border-subtle bg-surface-2 text-text-muted'}"
+                  >
+                    <span class="material-symbols-outlined text-[15px] {ciBusy ? 'animate-spin' : ''}">
+                      {ciBusy ? 'progress_activity' : 'event_available'}
+                    </span>
+                    <span>{ciLabel}</span>
                   </button>
                 {/if}
 
@@ -1699,7 +1805,7 @@
 {#if autoPingEditing}
   <AutoPingScheduleModal
     open
-    connectionName={autoPingEditing.name}
+    connectionName={autoPingEditing.name ?? undefined}
     reactive={autoPingMaps[autoPingEditing.provider as AutoPingProvider]?.[autoPingEditing.id] ===
       true}
     schedule={(autoPingSchedules[autoPingEditing.provider as AutoPingProvider]?.[

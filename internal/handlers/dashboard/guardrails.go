@@ -67,7 +67,14 @@ func (h *DashboardHandler) HandleUpdateGuardrailPolicy(w http.ResponseWriter, r 
 		handlerutil.WriteJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	handlerutil.WriteJSON(w, http.StatusOK, p)
+	// Re-read the row so the response carries the stored timestamps and
+	// tenant id, not the (timestamp-less) request body.
+	updated, err := h.Repo.GetGuardrailPolicy(id)
+	if err != nil || updated == nil {
+		handlerutil.WriteJSONError(w, http.StatusInternalServerError, "policy updated but could not be read back")
+		return
+	}
+	handlerutil.WriteJSON(w, http.StatusOK, updated)
 }
 
 // HandleGetGuardrailPolicies handles GET /api/guardrails/policies.
@@ -219,7 +226,7 @@ func validateGuardrailConfig(raw string) error {
 		return errGuardrailNoDetectors
 	}
 	for _, d := range probe.Detectors {
-		if d != "pii" && d != "injection" && d != "custom" {
+		if d != "pii" && d != "injection" && d != "secrets" && d != "custom" {
 			return errGuardrailUnknownDetector
 		}
 	}
@@ -257,7 +264,7 @@ const (
 	errGuardrailConfigJSON                = guardrailConfigError("config must be a JSON object")
 	errGuardrailNoDetectors               = guardrailConfigError("config.detectors must list at least one detector or customPatterns must be provided")
 	errGuardrailUnknownAction             = guardrailConfigError("config.action must be one of allow, log_only, warn, mask, block")
-	errGuardrailUnknownDetector           = guardrailConfigError("config.detectors may only contain pii, injection, and custom")
+	errGuardrailUnknownDetector           = guardrailConfigError("config.detectors may only contain pii, injection, secrets, and custom")
 	errGuardrailCustomPatternEmptyRegex   = guardrailConfigError("custom pattern regex cannot be empty")
 	errGuardrailCustomPatternInvalidRegex = guardrailConfigError("custom pattern regex is invalid")
 )

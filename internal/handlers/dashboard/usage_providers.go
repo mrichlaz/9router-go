@@ -71,6 +71,9 @@ func (r usageResult) toResponse() map[string]any {
 func fetchProviderUsage(ctx context.Context, provider string, data map[string]any) (usageResult, bool) {
 	accessToken, apiKey, psd := usageCreds(data)
 	switch provider {
+	case "cloudflare-ai":
+		// Workers AI has no quota API: read today's neurons from GraphQL Analytics.
+		return fetchCloudflareAiUsage(ctx, apiKey, psd), true
 	case "deepseek":
 		return fetchDeepseekUsage(ctx, apiKey), true
 	case "deeprelay":
@@ -92,7 +95,7 @@ func fetchProviderUsage(ctx context.Context, provider string, data map[string]an
 	case "grok-cli":
 		return fetchGrokCliUsage(ctx, accessToken, psd), true
 	case "codex":
-		return fetchCodexUsage(ctx, firstNonEmptyStr(accessToken, apiKey)), true
+		return fetchCodexUsageFor(ctx, firstNonEmptyStr(accessToken, apiKey), psdStr(psd, "chatgptAccountId")), true
 	case "claude":
 		return fetchClaudeUsage(ctx, firstNonEmptyStr(accessToken, apiKey)), true
 	case "gemini-web":
@@ -1502,11 +1505,29 @@ func parseKiroQuotaData(data map[string]any) usageResult {
 		if rt == "" {
 			rt = "unknown"
 		}
+		// A pooling seat answers two CREDIT rows: the NON_POOLED one carries
+		// usage but no limit, the POOLED one carries the shared pool. Keying
+		// both by resourceType made the later row overwrite the earlier, so the
+		// dashboard showed whichever came last — and when AWS sent the
+		// limit-less row last it read as "0 total, -0.59 remaining". The
+		// dimension is what tells them apart, so it always joins the key rather
+		// than only on collision: which row lands first must not decide the
+		// name a quota is shown under.
+		if dim, _ := b["dimensionType"].(string); strings.TrimSpace(dim) != "" {
+			rt += "_" + strings.ToLower(strings.TrimSpace(dim))
+		}
 		used := usageNum(b["currentUsageWithPrecision"], 0)
-		total := usageNum(b["usageLimitWithPrecision"], 0)
+		limit, hasLimit := b["usageLimitWithPrecision"]
+		unlimited := !hasLimit || limit == nil
+		total, remaining := 0.0, 0.0
+		if !unlimited {
+			total = usageNum(limit, 0)
+			remaining = total - used
+		}
 		quotas[rt] = map[string]any{
-			"used": used, "total": total, "remaining": total - used,
-			"resetAt": usageResetTimeToNil(resetAtStr(resetAt)), "unlimited": false,
+			"used": used, "total": total, "remaining": remaining,
+			"resetAt":   usageResetTimeToNil(resetAtStr(resetAt)),
+			"unlimited": unlimited,
 		}
 		if ft, ok := b["freeTrialInfo"].(map[string]any); ok {
 			fu := usageNum(ft["currentUsageWithPrecision"], 0)
@@ -1981,17 +2002,25 @@ var antigravityDailyBaseURL = "https://daily-cloudcode-pa.googleapis.com"
 const antigravityDashboardUA = providers.AntigravityCLIUserAgent
 
 var antigravityImportantModels = map[string]bool{
+	// Upstream open-sse/services/usage/google.js curates the paid-tier rows;
+	// Hydrogen is the newest Gemini 4 family and must appear in the tracker.
+	"gemini-4-hydrogen-xhigh": true, "gemini-4-hydrogen-high": true,
+	"gemini-4-hydrogen-medium": true, "gemini-4-hydrogen-low": true,
 	"gemini-4-carbon-high": true, "gemini-4-carbon-medium": true, "gemini-4-carbon-low": true,
 	"gemini-4-carbon":     true,
 	"gemini-4-argon-high": true, "gemini-4-argon-medium": true, "gemini-4-argon-low": true,
-	"gemini-4-argon":        true,
+	"gemini-4-argon":      true,
+	"gemini-4-neon-xhigh": true,
+	"gemini-4-neon-high":  true, "gemini-4-neon-medium": true, "gemini-4-neon-low": true,
+	"gemini-4-neon":         true,
 	"gemini-3.8-flash-high": true, "gemini-3.8-flash-medium": true, "gemini-3.8-flash-low": true,
 	"gemini-3.7-flash-high": true, "gemini-3.7-flash-medium": true, "gemini-3.7-flash-low": true,
 	"gemini-3.6-flash-high": true, "gemini-3.6-flash-medium": true, "gemini-3.6-flash-low": true,
 	"gemini-3.1-pro-high": true, "gemini-pro-agent": true, "gemini-3.1-pro-low": true,
 	"claude-sonnet-5-5-high": true, "claude-sonnet-5-5-medium": true, "claude-sonnet-5-5-low": true,
-	"claude-sonnet-5-5": true, "claude-opus-5-5-high": true, "claude-opus-5-5-medium": true,
-	"claude-opus-5-5-low": true, "claude-opus-5-5": true,
+	"claude-sonnet-5-5-max": true,
+	"claude-sonnet-5-5":     true, "claude-opus-5-5-high": true, "claude-opus-5-5-medium": true,
+	"claude-opus-5-5-low": true, "claude-opus-5-5": true, "claude-opus-5-5-max": true,
 	"claude-sonnet-4-6": true, "claude-opus-4-6-thinking": true,
 	"gpt-oss-120b-medium":    true,
 	"gemini-3.1-flash-image": true,
@@ -2003,7 +2032,7 @@ func antigravityDashboardHeaders(accessToken string) map[string]string {
 		"User-Agent":       antigravityDashboardUA,
 		"Content-Type":     "application/json",
 		"X-Client-Name":    "antigravity",
-		"X-Client-Version": providers.AntigravityIDEVersion,
+		"X-Client-Version": providers.AntigravityCLIVersion,
 	}
 }
 
@@ -2107,6 +2136,8 @@ func fetchAntigravityDashboardUsage(ctx context.Context, accessToken, projectID 
 				antigravityReconcileFamily(quotas, "gemini-", "image", wq)
 			} else if key == "gemini_argon_weekly" || key == "argon_weekly" {
 				antigravityReconcileFamily(quotas, "gemini-4-argon", "", wq)
+			} else if key == "gemini_neon_weekly" || key == "neon_weekly" {
+				antigravityReconcileFamily(quotas, "gemini-4-neon", "", wq)
 			} else if key == "claude_gpt_weekly" {
 				antigravityReconcileFamily(quotas, "claude-", "", wq)
 			}
@@ -2180,6 +2211,11 @@ func fetchAntigravityDashboardWeekly(ctx context.Context, accessToken, projectID
 			pattern: "argon",
 			weekly:  familyTarget{"gemini_argon_weekly", "Gemini 4 Argon (Weekly)", "weekly"},
 			session: familyTarget{"gemini_argon_session", "Gemini 4 Argon (5h)", "5h"},
+		},
+		{
+			pattern: "neon",
+			weekly:  familyTarget{"gemini_neon_weekly", "Gemini 4 Neon (Weekly)", "weekly"},
+			session: familyTarget{"gemini_neon_session", "Gemini 4 Neon (5h)", "5h"},
 		},
 		{
 			pattern: "gemini",
