@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
 )
 
 // ComboStrategy defines routing strategy, sticky limit, and judge model for a combo.
@@ -13,6 +14,17 @@ type ComboStrategy struct {
 	Strategy    string `json:"strategy,omitempty"`
 	StickyLimit int    `json:"stickyLimit,omitempty"`
 	JudgeModel  string `json:"judgeModel,omitempty"`
+	// IntentModel is the small model that reads each new turn and returns which
+	// intent label it is, so a combo can serve a strong model and a cheap one
+	// from one name. Empty means intent routing is off for this combo.
+	IntentModel string `json:"intentModel,omitempty"`
+	// IntentVocabulary is the comma-separated label set the classifier answers
+	// from. Empty means the same.
+	IntentVocabulary string `json:"intentVocabulary,omitempty"`
+	// IntentMembers maps a combo entry ("provider/model") to the labels it
+	// serves, as JSON: {"openai/gpt-4o":["strong"]}. An entry absent from it
+	// serves every label.
+	IntentMembers string `json:"intentMembers,omitempty"`
 	// Weights holds optional per-model weights for round-robin rotation.
 	Weights map[string]int `json:"weights,omitempty"`
 	// FirstTokenTimeoutMs bounds every combo candidate except the last until
@@ -216,6 +228,12 @@ type SettingsData struct {
 	// serving model's context budget. Off by default: like the other lossy
 	// savers, it rewrites request content, so the operator turns it on.
 	CompactEnabled bool `json:"compactEnabled"`
+	// SafeCleanupEnabled merges blank-line runs, strips trailing line
+	// whitespace (fenced code stays byte-identical) and drops a later
+	// system/developer message equal to an earlier one. Lossless formatting
+	// cleanup ported from OmniRoute's lite mode; off by default like every
+	// stage that rewrites request content, so the operator turns it on.
+	SafeCleanupEnabled bool `json:"safeCleanupEnabled"`
 	// PromptCacheEnabled arms the exact-match response cache on its own
 	// switch. It used to be reachable only through SemanticCacheEnabled, which
 	// made the safest cache layer hostage to the riskiest one; every reference
@@ -289,6 +307,15 @@ type SettingsData struct {
 	LoginLogoURL   string `json:"loginLogo,omitempty"`
 	TrayAppName    string `json:"trayAppName,omitempty"`
 	TrayIconURL    string `json:"trayIcon,omitempty"`
+
+	// CodexPlanOrderEnabled turns on tier-first ordering for Codex connection
+	// rotation. Off by default: an operator who never asked for it must keep
+	// today's routing exactly.
+	CodexPlanOrderEnabled bool `json:"codexPlanOrderEnabled,omitempty"`
+	// CodexPlanOrderTiers is the operator's ordered tier list, most preferred
+	// first. Entries outside codexplan.KnownTiers are dropped on write, so the
+	// stored list can only hold tiers the resolver knows how to rank.
+	CodexPlanOrderTiers []string `json:"codexPlanOrderTiers,omitempty"`
 }
 
 // ProviderThinking is one provider's operator reasoning override, mirroring
@@ -405,6 +432,7 @@ func cloneSettings(s *SettingsData) *SettingsData {
 	out.ProviderOverrides = cloneProviderOverrides(s.ProviderOverrides)
 	out.ProviderThinking = cloneProviderThinking(s.ProviderThinking)
 	out.PerModelRateLimit = clonePerModelRateLimit(s.PerModelRateLimit)
+	out.CodexPlanOrderTiers = slices.Clone(s.CodexPlanOrderTiers)
 	return &out
 }
 

@@ -69,7 +69,7 @@ beforeAll(async () => {
           : { session: { used: 10, total: 100, remaining: 90, resetAt: null, unlimited: false } },
         subscription: isClaude
           ? { plan: 'Max 20x' }
-          : { plan: codexPlan, expiresAt: '2026-12-09T15:04:05Z' },
+          : { plan: codexPlan, expiresAt: '2030-12-09T15:04:05Z' },
       }),
     })
   })
@@ -98,11 +98,18 @@ async function expandGroups(): Promise<void> {
   for (let i = 0, n = await collapsed.count(); i < n; i++) await collapsed.first().click()
 }
 
-/** The plan badge inside the card whose account name is `name`. */
+/**
+ * The plan badge inside the card whose account name is `name`.
+ *
+ * `filter({ hasText })` also matches every ancestor containing the name, so the
+ * deepest match is the card itself — the account name is a paragraph, not the
+ * card's heading, which holds the provider label.
+ */
 function badgeFor(name: string) {
   return page
     .locator('div.rounded-\\[14px\\]')
     .filter({ hasText: name })
+    .last()
     .locator('[data-plan-badge]')
 }
 

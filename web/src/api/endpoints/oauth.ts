@@ -132,7 +132,7 @@ const oauthEndpoints = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
-  authcodeExchange: (payload: { provider: string; code: string; redirectUri?: string; state?: string; name?: string }) =>
+  authcodeExchange: (payload: { provider: string; code: string; redirectUri?: string; state?: string; name?: string; reconnectConnectionId?: string }) =>
     request<{ status: string; connectionId: string; error?: string }>('/api/oauth/authcode/exchange', {
       method: 'POST',
       body: JSON.stringify(payload),
@@ -235,6 +235,11 @@ const oauthEndpoints = {
     }),
   kiroAutoImport: () =>
     request<{ found: boolean; refreshToken?: string; error?: string }>('/api/oauth/kiro/auto-import'),
+  // Command Code CLI credential (upstream decolua/9router@b114fa9f): reads
+  // ~/.commandcode/auth.json on the server host and returns the apiKey the
+  // API-key form is filled with.
+  commandcodeAutoImport: () =>
+    request<{ found: boolean; apiKey?: string; userId?: string | null; userName?: string | null; keyName?: string | null; authenticatedAt?: string | null; source?: string; error?: string }>('/api/oauth/commandcode/auto-import'),
   kiroApiKey: (apiKey: string, region?: string) =>
     request<{ success: boolean; id?: string; error?: string }>('/api/oauth/kiro/api-key', {
       method: 'POST',

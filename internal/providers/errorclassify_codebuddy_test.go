@@ -61,18 +61,39 @@ func TestClassifyErrorForProvider_CbaiAliasResolves(t *testing.T) {
 	}
 }
 
+// CodeBuddy's codes are its own vocabulary, so they are read on the CodeBuddy
+// lanes only. The unscoped reading they had before the provider split parked
+// unrelated accounts: "11158" is a bare number, and a body quoting it was
+// enough to park any provider's connection for two minutes.
 func TestClassifyError_CodebuddyCodes(t *testing.T) {
-	cls1 := ClassifyError(400, "11158: model_not_in_plan", 0)
-	if !cls1.ShouldFallback {
-		t.Error("expected fallback for 11158")
+	for _, provider := range []string{"codebuddy-cn", "codebuddy-intl", "cbcn", "cbai"} {
+		t.Run(provider, func(t *testing.T) {
+			cls1 := ClassifyErrorForProvider(400, "11158: model_not_in_plan", 0, provider)
+			if !cls1.ShouldFallback {
+				t.Error("expected fallback for 11158")
+			}
+			cls2 := ClassifyErrorForProvider(400, "14018: credits exhausted", 0, provider)
+			if !cls2.ShouldFallback || cls2.CooldownMs != cooldownLong {
+				t.Errorf("14018 classified %+v, want cooldownLong", cls2)
+			}
+			cls3 := ClassifyErrorForProvider(400, "11140: account has been restricted due to unusual activity", 0, provider)
+			if !cls3.ShouldFallback || cls3.CooldownMs != cooldownAddressRefused {
+				t.Errorf("11140 classified %+v, want cooldownAddressRefused", cls3)
+			}
+		})
 	}
-	cls2 := ClassifyError(400, "14018: credits exhausted", 0)
-	if !cls2.ShouldFallback || cls2.CooldownMs != cooldownLong {
-		t.Errorf("14018 classified %+v, want cooldownLong", cls2)
-	}
-	cls3 := ClassifyError(400, "11140: account has been restricted due to unusual activity", 0)
-	if !cls3.ShouldFallback || cls3.CooldownMs != cooldownAddressRefused {
-		t.Errorf("11140 classified %+v, want cooldownAddressRefused", cls3)
+}
+
+// The same codes elsewhere are somebody else's prose: they must not park an
+// account that has nothing to do with CodeBuddy.
+func TestClassifyError_CodebuddyCodesStayOffOtherProviders(t *testing.T) {
+	for _, provider := range []string{"openai", "kiro", "gemini", ""} {
+		for _, code := range []string{"11158: model_not_in_plan", "14018: credits exhausted", "11140: account has been restricted due to unusual activity"} {
+			cls := ClassifyErrorForProvider(400, code, 0, provider)
+			if cls.ShouldFallback {
+				t.Errorf("provider %q classified CodeBuddy's %q as %+v, want request-scoped", provider, code, cls)
+			}
+		}
 	}
 }
 
@@ -91,11 +112,11 @@ func TestClassifyErrorForProvider_CodebuddyIntlAccountBan(t *testing.T) {
 		}
 	}
 
-	// The 2h park is intl-only. Everywhere else the same display wording
-	// still matches the generic risk-control rule and its 30-minute address
-	// cooldown — never the 2h park.
-	if cls := ClassifyErrorForProvider(403, msg, 0, "openai"); cls.CooldownMs != cooldownAddressRefused {
-		t.Errorf("openai classified %+v, want the generic risk-control cooldown (%dms)", cls, cooldownAddressRefused)
+	// The 2h park is intl-only. Everywhere else the same display wording must
+	// never reach it: CodeBuddy's risk-control vocabulary is provider-scoped,
+	// so an unrelated provider keeps the generic 403 verdict.
+	if cls := ClassifyErrorForProvider(403, msg, 0, "openai"); cls.CooldownMs == want {
+		t.Errorf("openai took the intl ban cooldown: %+v", cls)
 	}
 	if cls := ClassifyErrorForProvider(403, msg, 0, "codebuddy-cn"); cls.CooldownMs == want {
 		t.Errorf("codebuddy-cn took the intl ban cooldown: %+v", cls)

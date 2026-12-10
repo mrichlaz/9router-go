@@ -35,7 +35,7 @@ func (h *MediaHandler) HandleEmbeddings(w http.ResponseWriter, r *http.Request) 
 	if !h.ChatH.EnforceModelAccess(w, r, reqBody.Model) {
 		return
 	}
-	modelInfo, err := h.ChatH.ResolveModel(reqBody.Model)
+	modelInfo, err := h.ChatH.ResolveModel(r.Context(), reqBody.Model)
 	if err != nil {
 		handlerutil.WriteJSONError(w, http.StatusBadRequest, err.Error())
 		return
@@ -54,6 +54,17 @@ func (h *MediaHandler) HandleEmbeddings(w http.ResponseWriter, r *http.Request) 
 	// receive it. Gate on the exact registry set, not a suffix.
 	if providers.ResolveAlias(modelInfo.Provider) == "nvidia" && nvidiaAsymmetricEmbeddingModels[modelInfo.Model] {
 		finalBody = forwardNvidiaEmbeddingInputType(finalBody)
+	}
+	// A local Ollama daemon serves /v1/embeddings under its own host spelling:
+	// the generic builder appends "/embeddings" to whatever base URL the lane
+	// resolved, which doubles a saved /v1 or /v1/embeddings suffix and drops
+	// the /v1 on a bare host (upstream decolua/9router@10cd6c08 parity,
+	// ollamaLocal.js buildUrl). Its dimensions field is forwarded only when
+	// it is a positive number (ollamaLocal.js buildBody).
+	if providers.ResolveAlias(modelInfo.Provider) == "ollama-local" {
+		finalBody = forwardOllamaEmbeddingDimensions(finalBody)
+		h.forwardJSONMediaLane(w, r, body, finalBody, modelInfo, "/embeddings", true, buildOllamaEmbeddingsURL)
+		return
 	}
 
 	h.forwardJSONMediaLane(w, r, body, finalBody, modelInfo, "/embeddings", true, buildEmbeddingsURL)
@@ -87,7 +98,7 @@ func (h *MediaHandler) HandleRerank(w http.ResponseWriter, r *http.Request) {
 	if !h.ChatH.EnforceModelAccess(w, r, reqBody.Model) {
 		return
 	}
-	modelInfo, err := h.ChatH.ResolveModel(reqBody.Model)
+	modelInfo, err := h.ChatH.ResolveModel(r.Context(), reqBody.Model)
 	if err != nil {
 		handlerutil.WriteJSONError(w, http.StatusBadRequest, err.Error())
 		return
@@ -119,6 +130,55 @@ func buildEmbeddingsURL(baseURL string) string {
 		return strings.Replace(baseURL, "/chat/completions", "/embeddings", 1)
 	}
 	return strings.TrimRight(baseURL, "/") + "/embeddings"
+}
+
+// buildOllamaEmbeddingsURL resolves a local Ollama daemon's /v1/embeddings
+// lane from a base URL in any stored spelling (upstream decolua/9router@10cd6c08
+// parity, ollamaLocal.js buildUrl): the chat-completions route the lane
+// resolves every host to, a trailing /v1/embeddings, a trailing /v1 and
+// trailing slashes are all stripped before the lane is appended, so a saved
+// host never dials /v1/v1/embeddings or /v1/embeddings/embeddings.
+func buildOllamaEmbeddingsURL(baseURL string) string {
+	host := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	host = strings.TrimSuffix(host, "/chat/completions")
+	host = strings.TrimSuffix(host, "/v1/embeddings")
+	host = strings.TrimSuffix(host, "/v1")
+	return host + "/v1/embeddings"
+}
+
+// forwardOllamaEmbeddingDimensions drops a non-positive "dimensions" from an
+// embeddings body: the local daemon accepts a positive integer only, and
+// upstream forwards the field only when it is finite and greater than zero
+// (upstream decolua/9router@10cd6c08, ollamaLocal.js buildBody). A body without
+// the field — or with a positive one — is returned byte-identical.
+func forwardOllamaEmbeddingDimensions(body []byte) []byte {
+	var payload map[string]any
+	if err := json.Unmarshal(body, &payload); err != nil || payload == nil {
+		return body
+	}
+	raw, exists := payload["dimensions"]
+	if !exists || raw == nil {
+		return body
+	}
+	switch v := raw.(type) {
+	case float64:
+		if v > 0 {
+			return body
+		}
+	case int:
+		if v > 0 {
+			return body
+		}
+	case int64:
+		if v > 0 {
+			return body
+		}
+	}
+	delete(payload, "dimensions")
+	if updated, err := json.Marshal(payload); err == nil {
+		return updated
+	}
+	return body
 }
 
 // forwardGeminiEmbeddingDimensions maps incoming OpenAI "dimensions" to

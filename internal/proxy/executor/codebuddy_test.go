@@ -258,6 +258,96 @@ func TestTransformCodebuddyBody_SanitizesChannelMarkers(t *testing.T) {
 	}
 }
 
+func TestSanitizeChannelMarkers_AgentIdentityMarkers(t *testing.T) {
+	// decolua/9router 3ca046398 AGENT_PATTERN parity: each new alternative
+	// must be neutralized case-insensitively.
+	tests := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{"coding agent", "You are a coding agent for this repo.", "[external-client-identity] for this repo."},
+		{"code agent", "you are a code agent", "[external-client-identity]"},
+		{"ai agent", "You are an AI agent", "[external-client-identity]"},
+		{"powerful ai agent", "You are a powerful AI agent with tools.", "[external-client-identity] with tools."},
+		{"distant powerful ai agent", "You are an extremely capable and powerful ai agent", "[external-client-identity]"},
+		{"orchestration capabilities", "It has orchestration capabilities for subagents.", "It has [external-client-identity] for subagents."},
+		{"agent identity tag", "Identity: <agent-identity> end", "Identity: [external-client-identity] end"},
+		{"role tag", "<Role>\nDo work.\n</Role>", "[external-client-identity]\nDo work.\n</Role>"},
+		{"behavior instructions tag", "<Behavior_Instructions>be terse</Behavior_Instructions>", "[external-client-identity]be terse</Behavior_Instructions>"},
+		{"existing claude code marker", "You are Claude Code.", "[external-client-identity]."},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := sanitizeChannelMarkers(tt.in); got != tt.want {
+				t.Errorf("sanitizeChannelMarkers(%q) = %q, want %q", tt.in, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestSanitizeChannelMarkers_LeavesNormalPromptsUntouched(t *testing.T) {
+	tests := []struct {
+		name string
+		in   string
+	}{
+		{"developer prompt", "Add a table-driven test for ResolveModelAlias. Use t.Run subtests."},
+		{"role question", "What does the role field do in the messages array?"},
+		{"agent word in prose", "The agent loop retries three times before failing."},
+		{"capabilities prose", "List the provider capabilities and context window."},
+		{"identity prose", "Keep the <identity> block out of the request body."},
+		{"empty", ""},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := sanitizeChannelMarkers(tt.in); got != tt.in {
+				t.Errorf("sanitizeChannelMarkers(%q) = %q, want unchanged", tt.in, got)
+			}
+		})
+	}
+}
+
+func TestTransformCodebuddyBody_SanitizesAgentIdentityMarkers(t *testing.T) {
+	input := `{"model":"glm-5.2","messages":[
+		{"role":"system","content":"You are a powerful AI agent.\n<Role>Engineer</Role>"},
+		{"role":"user","content":"fix the failing test"}
+	]}`
+	out, err := transformCodebuddyBody([]byte(input))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	var m struct {
+		Messages []struct {
+			Role    string `json:"role"`
+			Content any    `json:"content"`
+		} `json:"messages"`
+	}
+	if err := json.Unmarshal(out, &m); err != nil {
+		t.Fatalf("unmarshal output: %v", err)
+	}
+	if len(m.Messages) != 2 {
+		t.Fatalf("expected 2 messages, got %d: %s", len(m.Messages), out)
+	}
+	sys, ok := m.Messages[0].Content.(string)
+	if !ok {
+		t.Fatalf("system content must be string, got %T", m.Messages[0].Content)
+	}
+	if !strings.HasPrefix(sys, "You are CodeBuddy Code.") {
+		t.Errorf("system prompt must start with 'You are CodeBuddy Code.', got %q", sys)
+	}
+	if strings.Contains(sys, "powerful AI agent") || strings.Contains(sys, "<Role>") {
+		t.Errorf("system prompt must sanitize agent identity markers, got %q", sys)
+	}
+	if !strings.Contains(sys, "[external-client-identity]") {
+		t.Errorf("system prompt must replace markers with [external-client-identity], got %q", sys)
+	}
+	if !strings.Contains(sys, "Engineer") {
+		t.Errorf("system prompt must preserve non-marker caller text, got %q", sys)
+	}
+}
+
 func TestSSEToOpenAIJSON_MergesChunks(t *testing.T) {
 	sse := "data: {\"id\":\"chatcmpl-1\",\"created\":123,\"model\":\"glm-5.2\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hello\"}}]}\n\n" +
 		"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\" world\"}}]}\n\n" +
@@ -699,5 +789,72 @@ func TestTransformCodebuddyBody_ReasoningMapping(t *testing.T) {
 	}
 	if asst.ReasoningContent != "" {
 		t.Errorf("reasoning_content should be deleted/mapped, got %q", asst.ReasoningContent)
+	}
+}
+
+// A trailing chunk that carries an empty, whitespace-only or null
+// finish_reason must not clear the terminal reason an earlier chunk latched.
+// Upstreams that append a usage-only or keep-alive frame after the terminal
+// frame otherwise had a real reason (SAFETY, MAX_TOKENS, tool_calls) masked as
+// "stop". Prior art: CLIProxyAPI 0b29bf1baef33576f7945b4b30fe192a6433cddd.
+func TestSSEToOpenAIJSON_KeepsTerminalFinishReason(t *testing.T) {
+	tests := []struct {
+		name  string
+		trail string
+	}{
+		{name: "trailing empty string", trail: `{"choices":[{"index":0,"delta":{},"finish_reason":""}]}`},
+		{name: "trailing whitespace", trail: `{"choices":[{"index":0,"delta":{},"finish_reason":"   "}]}`},
+		{name: "trailing null", trail: `{"choices":[{"index":0,"delta":{},"finish_reason":null}]}`},
+		{name: "trailing absent", trail: `{"choices":[{"index":0,"delta":{}}]}`},
+		{name: "trailing usage-only chunk", trail: `{"choices":[],"usage":{"prompt_tokens":1,"completion_tokens":2}}`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			sse := "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}]}\n\n" +
+				"data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n" +
+				"data: " + tt.trail + "\n\n" +
+				"data: [DONE]\n\n"
+			out, ok := sseToOpenAIJSON([]byte(sse))
+			if !ok {
+				t.Fatal("expected SSE detected")
+			}
+			var resp struct {
+				Choices []struct {
+					FinishReason string `json:"finish_reason"`
+				} `json:"choices"`
+			}
+			if err := json.Unmarshal(out, &resp); err != nil {
+				t.Fatalf("output not valid JSON: %v\n%s", err, out)
+			}
+			if len(resp.Choices) != 1 {
+				t.Fatalf("expected 1 choice, got %d", len(resp.Choices))
+			}
+			if resp.Choices[0].FinishReason != "tool_calls" {
+				t.Errorf("finish_reason = %q, want %q", resp.Choices[0].FinishReason, "tool_calls")
+			}
+		})
+	}
+}
+
+// The guard must not invent a reason: a stream that never reported one still
+// folds to the "stop" default the fold has always used.
+func TestSSEToOpenAIJSON_NoFinishReasonStillDefaultsToStop(t *testing.T) {
+	sse := "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}]}\n\n" +
+		"data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":null}]}\n\n" +
+		"data: [DONE]\n\n"
+	out, ok := sseToOpenAIJSON([]byte(sse))
+	if !ok {
+		t.Fatal("expected SSE detected")
+	}
+	var resp struct {
+		Choices []struct {
+			FinishReason string `json:"finish_reason"`
+		} `json:"choices"`
+	}
+	if err := json.Unmarshal(out, &resp); err != nil {
+		t.Fatalf("output not valid JSON: %v\n%s", err, out)
+	}
+	if len(resp.Choices) != 1 || resp.Choices[0].FinishReason != "stop" {
+		t.Errorf("finish_reason = %+v, want stop", resp.Choices)
 	}
 }
