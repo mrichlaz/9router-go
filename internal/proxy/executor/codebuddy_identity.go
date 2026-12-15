@@ -22,11 +22,13 @@ import (
 
 // codebuddyCLIVersion is the official CLI build this identity mimics.
 // Source: @tencent-ai/codebuddy-code@2.179.3 product.json (platform CLI),
-// unpacked 2026-11-03. codebuddyCLINodeVersion is the node the launcher
-// downloads and verifies; codebuddyCLISDKVersion is the bundled OpenAI SDK.
+// unpacked 2026-11-03; bumped to 2.190.0 per Coding2API and codebuddy2api
+// (both updated 2026-12-11..15, after the WorkBuddy Code 5.0 release).
+// codebuddyCLINodeVersion is the node the launcher downloads and verifies;
+// codebuddyCLISDKVersion is the bundled [OI] SDK.
 const (
-	codebuddyCLIVersion     = "2.179.3"
-	codebuddyCLINodeVersion = "v22.23.3"
+	codebuddyCLIVersion     = "2.190.0"
+	codebuddyCLINodeVersion = "v24.21.0"
 	codebuddyCLISDKVersion  = "7.39.0"
 )
 

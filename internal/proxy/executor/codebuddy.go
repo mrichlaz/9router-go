@@ -49,8 +49,8 @@ var codebuddyRateLimitRegex = regexp.MustCompile(`(?i)超出频率限制|frequen
 // Its UA is two segments because the shipped adapter drops the OpenAI SDK's
 // own user-agent, and its runtime is the node build its launcher downloads.
 const (
-	codebuddyIntlUserAgent = "WorkBuddy/5.8.4 workbuddy-ai/5.8.4 CLI/2.161.0"
-	codebuddyIntlIDEVer    = "5.8.4"
+	codebuddyIntlUserAgent = "WorkBuddy/5.12.4 WorkBuddy AI/5.12.4 CLI/2.181.0"
+	codebuddyIntlIDEVer    = "5.12.4"
 	codebuddyIntlDomain    = "www.workbuddy.ai"
 
 	// codebuddyConversationHeader* name the family the intl gateway's channel
@@ -283,6 +283,22 @@ func transformCodebuddyBody(body []byte) ([]byte, error) {
 	// Force stream — CodeBuddy rejects non-stream (HTTP 400, code 11101)
 	reqMap["stream"] = true
 
+	// CodeBuddy ignores max_completion_tokens and only reads max_tokens
+	// (Coding2API §3.4). Promote it when the caller used the newer spelling.
+	if _, ok := reqMap["max_tokens"]; !ok {
+		if mct, ok := reqMap["max_completion_tokens"]; ok && mct != nil {
+			reqMap["max_tokens"] = mct
+			delete(reqMap, "max_completion_tokens")
+		}
+	}
+
+	// The gateway rejects unsupported image mime types with 11133/11135; fail
+	// fast with a clear 400 before spending an upstream call (Coding2API image
+	// mime whitelist).
+	if err := validateCodebuddyImageParts(reqMap); err != nil {
+		return nil, err
+	}
+
 	// Handle reasoning_effort / reasoning_summary. Reasoning is opt-in:
 	// upstream decolua/9router #2071 only mirrors reasoning_summary when the
 	// client actually asked for reasoning. An empty string is falsy upstream
@@ -369,7 +385,80 @@ func transformCodebuddyBody(body []byte) ([]byte, error) {
 	messages = append(messages, otherMessages...)
 	reqMap["messages"] = messages
 
+	// Tool descriptions are system-prompt-adjacent text the gateway's 11128
+	// content guard scans too (Coding2API sanitize_channel_markers covers
+	// tools[].function.description).
+	if tools, ok := reqMap["tools"].([]any); ok {
+		for _, raw := range tools {
+			tm, ok := raw.(map[string]any)
+			if !ok {
+				continue
+			}
+			fn, ok := tm["function"].(map[string]any)
+			if !ok {
+				continue
+			}
+			if desc, ok := fn["description"].(string); ok && desc != "" {
+				fn["description"] = scrubCodebuddyChannelPhrases(sanitizeChannelMarkers(desc))
+			}
+		}
+	}
+
 	return json.Marshal(reqMap)
+}
+
+// codebuddyAllowedImageMimes is the image mime whitelist the CodeBuddy
+// gateway accepts; anything else is rejected upstream with 11133/11135.
+var codebuddyAllowedImageMimes = map[string]bool{
+	"image/png":  true,
+	"image/jpeg": true,
+	"image/jpg":  true,
+	"image/webp": true,
+}
+
+// validateCodebuddyImageParts walks every message's content parts and rejects
+// a data-URL image whose mime is outside the whitelist. Every image is checked,
+// not just the first, so a mixed payload cannot slip a bad part through.
+func validateCodebuddyImageParts(reqMap map[string]any) error {
+	messages, _ := reqMap["messages"].([]any)
+	for _, raw := range messages {
+		m, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		parts, ok := m["content"].([]any)
+		if !ok {
+			continue
+		}
+		for _, rawPart := range parts {
+			part, ok := rawPart.(map[string]any)
+			if !ok || part["type"] != "image_url" {
+				continue
+			}
+			url := ""
+			switch v := part["image_url"].(type) {
+			case string:
+				url = v
+			case map[string]any:
+				url, _ = v["url"].(string)
+			}
+			if !strings.HasPrefix(url, "data:") {
+				continue
+			}
+			meta := url[len("data:"):]
+			semi := strings.IndexByte(meta, ';')
+			if semi < 0 {
+				continue
+			}
+			mime := strings.ToLower(meta[:semi])
+			if mime != "" && !codebuddyAllowedImageMimes[mime] {
+				return proxy.UpstreamFailure(http.StatusBadRequest,
+					fmt.Sprintf("unsupported image format %q: CodeBuddy accepts %s",
+						mime, "image/png, image/jpeg, image/webp"))
+			}
+		}
+	}
+	return nil
 }
 
 // cfgBaseURL returns the request target for log lines without panicking on a
@@ -412,7 +501,7 @@ func codebuddyIdentityHeaders(req *Request, cfg *providers.ProviderConfig) map[s
 		"X-IDE-Type":                  "CLI",
 		"X-IDE-Name":                  "CLI",
 		"X-IDE-Version":               codebuddyCLIVersion,
-		"X-Private-Data":              "false",
+		"X-Private-Data":              codebuddyPrivateDataFlag(req),
 		"X-Requested-With":            "XMLHttpRequest",
 		"X-CodeBuddy-Request":         "1",
 		"X-Domain":                    codebuddyDomain(req, cfg, false),
@@ -450,19 +539,140 @@ func codebuddyIntlIdentityHeaders(req *Request, cfg *providers.ProviderConfig) m
 		"X-Agent-Intent":      "craft",
 		"X-Agent-Purpose":     "conversation",
 		"X-Agent-Type":        "main",
+		"X-Agent-Runtime":     "local-agent",
 	}
 	// The desktop client names the model it is asking for beside the body field.
 	if model := codebuddyRequestModel(req); model != "" {
 		h["X-Model-ID"] = model
 	}
-	// X-User-Id is the signed-in account. The credential is the access token and
-	// its `sub` claim is exactly that id; anything that is not a parseable JWT
-	// omits the header instead of sending an empty one — an empty identity header
+	// X-User-Id / X-Enterprise-Id / X-Tenant-Id / X-Userinfo / X-Id-Source /
+	// X-Auth-Method mirror the account metadata codebuddy2api sends. Omitted
+	// rather than blanked when they cannot be known — a blank identity header
 	// is a mismatch the gateway can see, which is worse than its absence.
-	if sub := codebuddyTokenSubject(req); sub != "" {
-		h["X-User-Id"] = sub
-	}
+	applyCodebuddyAccountIdentityHeaders(h, req)
 	return h
+}
+
+// codebuddyJWTClaims are the unsigned client-metadata claims of a CodeBuddy
+// access token (the upstream still authenticates the signature). Mirrors
+// codebuddy2api app/client_profiles.py::_jwt_claims.
+type codebuddyJWTClaims struct {
+	Sub          string `json:"sub"`
+	IDSource     string `json:"id_source"`
+	TokenSource  string `json:"token_source"`
+	EnterpriseID string `json:"enterpriseId"`
+}
+
+func codebuddyJWTClaimsOf(req *Request) codebuddyJWTClaims {
+	var claims codebuddyJWTClaims
+	if req == nil {
+		return claims
+	}
+	token := strings.TrimSpace(req.APIKey)
+	parts := strings.Split(token, ".")
+	if len(parts) != 3 || parts[1] == "" {
+		return claims
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(strings.TrimRight(parts[1], "="))
+	if err != nil {
+		return claims
+	}
+	if err := json.Unmarshal(payload, &claims); err != nil {
+		return codebuddyJWTClaims{}
+	}
+	return claims
+}
+
+// codebuddyIdentityValue keeps a claim/account value only when it is a short
+// printable ASCII token, the same gate codebuddy2api applies before putting a
+// value in a header.
+func codebuddyIdentityValue(v string) string {
+	v = strings.TrimSpace(v)
+	if v == "" || len(v) > 128 {
+		return ""
+	}
+	for i := range len(v) {
+		if v[i] < 0x20 || v[i] > 0x7e {
+			return ""
+		}
+	}
+	return v
+}
+
+func codebuddyConnDataString(req *Request, keys ...string) string {
+	if req == nil || req.ConnData == nil {
+		return ""
+	}
+	for _, k := range keys {
+		if v, ok := req.ConnData[k].(string); ok && strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
+}
+
+// codebuddyPrivateDataFlag mirrors the CN CLI's enterprise rule (codebuddy2api
+// app/client_profiles.py): an enterprise account sets X-Private-Data=true,
+// personal accounts keep false.
+func codebuddyPrivateDataFlag(req *Request) string {
+	if req == nil {
+		return "false"
+	}
+	claims := codebuddyJWTClaimsOf(req)
+	if firstNonEmpty(
+		codebuddyIdentityValue(claims.EnterpriseID),
+		codebuddyIdentityValue(codebuddyConnDataString(req, "enterpriseId", "enterprise_id")),
+	) != "" {
+		return "true"
+	}
+	return "false"
+}
+
+// applyCodebuddyAccountIdentityHeaders attaches the account-shaped identity
+// headers the official clients send: X-User-Id, X-Enterprise-Id/X-Tenant-Id,
+// X-Id-Source, X-Auth-Method and the base64 X-Userinfo blob. Values come from
+// the token's claims and the connection metadata; anything unknown is omitted.
+func applyCodebuddyAccountIdentityHeaders(h map[string]string, req *Request) {
+	if h == nil || req == nil {
+		return
+	}
+	claims := codebuddyJWTClaimsOf(req)
+	uid := firstNonEmpty(codebuddyIdentityValue(claims.Sub), codebuddyIdentityValue(codebuddyConnDataString(req, "uid")))
+	enterpriseID := firstNonEmpty(
+		codebuddyIdentityValue(claims.EnterpriseID),
+		codebuddyIdentityValue(codebuddyConnDataString(req, "enterpriseId", "enterprise_id")),
+	)
+	idSource := codebuddyIdentityValue(claims.IDSource)
+	tokenSource := codebuddyIdentityValue(claims.TokenSource)
+	if uid != "" && headerFold(h, "X-User-Id") == "" {
+		setHeaderFold(h, "X-User-Id", uid)
+	}
+	if enterpriseID != "" {
+		setHeaderFold(h, "X-Enterprise-Id", enterpriseID)
+		setHeaderFold(h, "X-Tenant-Id", enterpriseID)
+	}
+	if idSource != "" {
+		setHeaderFold(h, "X-Id-Source", idSource)
+	}
+	if tokenSource != "" {
+		setHeaderFold(h, "X-Auth-Method", tokenSource)
+	}
+	if uid == "" || (enterpriseID == "" && idSource == "" && tokenSource == "") {
+		return
+	}
+	userinfo := map[string]string{"uin": uid}
+	if enterpriseID != "" {
+		userinfo["owner_uin"] = enterpriseID
+	}
+	if idSource != "" {
+		userinfo["id_source"] = idSource
+	}
+	if tokenSource != "" {
+		userinfo["token_source"] = tokenSource
+	}
+	if b, err := json.Marshal(userinfo); err == nil {
+		setHeaderFold(h, "X-Userinfo", base64.StdEncoding.EncodeToString(b))
+	}
 }
 
 // codebuddyRequestModel reads the model a request name for the X-Model-ID
@@ -478,25 +688,7 @@ func codebuddyRequestModel(req *Request) string {
 // Returns "" for anything that is not a two-dot JWT with a string sub, so a
 // plain API key never produces a half-filled identity header.
 func codebuddyTokenSubject(req *Request) string {
-	if req == nil {
-		return ""
-	}
-	token := strings.TrimSpace(req.APIKey)
-	parts := strings.Split(token, ".")
-	if len(parts) != 3 || parts[1] == "" {
-		return ""
-	}
-	payload, err := base64.RawURLEncoding.DecodeString(strings.TrimRight(parts[1], "="))
-	if err != nil {
-		return ""
-	}
-	var claims struct {
-		Sub string `json:"sub"`
-	}
-	if err := json.Unmarshal(payload, &claims); err != nil {
-		return ""
-	}
-	return strings.TrimSpace(claims.Sub)
+	return strings.TrimSpace(codebuddyJWTClaimsOf(req).Sub)
 }
 
 // codebuddyIntlHeaders fills bag with the intl channel's headers: the WorkBuddy
@@ -549,6 +741,7 @@ func codebuddyHeadersForChannel(req *Request, cfg *providers.ProviderConfig, bod
 	h[codebuddyConvIDHeader] = codebuddySessionConversationID(req, body)
 	h[codebuddyConvRequestIDHeader] = strings.ReplaceAll(uuid.NewString(), "-", "")
 	h[codebuddyConvMessageIDHeader] = reqID
+	applyCodebuddyAccountIdentityHeaders(h, req)
 	applyCodebuddyCKKeyIdentity(h, req)
 	return h, nil
 }
@@ -866,8 +1059,17 @@ func classifyCodebuddyFailure(body []byte, intl bool) (codebuddyFailure, bool) {
 		}
 		return codebuddyFailure{
 			status:     http.StatusTooManyRequests,
-			message:    "CodeBuddy rate limit: " + m,
+			message:    "CodeBuddy model rate limit (6004): " + m,
 			retryAfter: codebuddyRetryAfter(msg),
+		}, true
+	}
+	// Model-blocked codes (11102 absent model, 11158 not in plan) are
+	// per-model verdicts: the account still serves other models.
+	if data.Code == 11102 || data.Code == 11158 {
+		m := firstNonEmpty(msg, display, "model not available on this account")
+		return codebuddyFailure{
+			status:  http.StatusBadRequest,
+			message: "CodeBuddy model blocked (" + strconv.Itoa(data.Code) + "): " + m,
 		}, true
 	}
 	if !intl {

@@ -166,14 +166,21 @@ var ErrorRules = []ErrorRule{
 // prose forms (#856). Both CodeBuddy lanes share one executor
 // (open-sse/executors/codebuddy-intl.js), so both read them.
 var codebuddyCodeRules = []ErrorRule{
-	{Text: "11158", CooldownMs: cooldownLong},
-	{Text: "model_not_in_plan", CooldownMs: cooldownLong},
-	{Text: "当前账号类型暂不支持该模型", CooldownMs: cooldownLong},
+	// Plan/model blocks are verdicts on one model, not the account: the
+	// credential keeps serving every other model on its plan (Coding2API
+	// MODEL_BLOCKED_CODES = 11158 + 11102).
+	{Text: "11158", CooldownMs: cooldownLong, ModelScoped: true},
+	{Text: "model_not_in_plan", CooldownMs: cooldownLong, ModelScoped: true},
+	{Text: "当前账号类型暂不支持该模型", CooldownMs: cooldownLong, ModelScoped: true},
+	{Text: "codebuddy model blocked", CooldownMs: cooldownLong, ModelScoped: true},
 	{Text: "14018", CooldownMs: cooldownLong},
 	{Text: "额度已用尽", CooldownMs: cooldownLong, Quota: true},
 	{Text: "11140", CooldownMs: cooldownAddressRefused},
 	{Text: "account has been restricted due to unusual activity", CooldownMs: cooldownAddressRefused},
 	{Text: "账号存在异常行为", CooldownMs: cooldownAddressRefused},
+	// 6004 / frequency limit is per-model throttling on CodeBuddy: cool the
+	// provider/model pair with backoff, leave the account serving other models.
+	{Text: "codebuddy model rate limit", Backoff: true, ModelScoped: true},
 }
 
 // ProviderErrorRules holds the verdicts that only one provider's upstream
@@ -423,6 +430,7 @@ func matchRules(rules []ErrorRule, lowerError string, statusCode, backoffLevel i
 					ShouldFallback:  true,
 					CooldownMs:      GetQuotaCooldown(newLevel),
 					NewBackoffLevel: newLevel,
+					ModelScoped:     rule.ModelScoped,
 				}, true
 			}
 			return ErrorClassification{
@@ -441,12 +449,14 @@ func matchRules(rules []ErrorRule, lowerError string, statusCode, backoffLevel i
 					ShouldFallback:  true,
 					CooldownMs:      GetQuotaCooldown(newLevel),
 					NewBackoffLevel: newLevel,
+					ModelScoped:     rule.ModelScoped,
 				}, true
 			}
 			return ErrorClassification{
 				ShouldFallback:  true,
 				CooldownMs:      rule.CooldownMs,
 				NewBackoffLevel: backoffLevel,
+				ModelScoped:     rule.ModelScoped,
 			}, true
 		}
 	}

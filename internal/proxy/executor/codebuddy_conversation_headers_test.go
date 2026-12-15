@@ -95,13 +95,13 @@ func TestCodebuddyHeaders_ChannelVerification(t *testing.T) {
 
 	cnHeaders := codebuddyHeaders(cnReq, cnCfg, cnReq.Body)
 
-	if cnHeaders["User-Agent"] != "CLI/2.179.3 CodeBuddy/2.179.3" {
+	if cnHeaders["User-Agent"] != "CLI/2.190.0 CodeBuddy/2.190.0" {
 		t.Errorf("cn User-Agent = %q", cnHeaders["User-Agent"])
 	}
 	if cnHeaders["X-App"] != "cli" {
 		t.Errorf("cn X-App = %q", cnHeaders["X-App"])
 	}
-	if cnHeaders["X-IDE-Type"] != "CLI" || cnHeaders["X-IDE-Name"] != "CLI" || cnHeaders["X-IDE-Version"] != "2.179.3" {
+	if cnHeaders["X-IDE-Type"] != "CLI" || cnHeaders["X-IDE-Name"] != "CLI" || cnHeaders["X-IDE-Version"] != "2.190.0" {
 		t.Errorf("cn IDE headers mismatch: type=%q name=%q ver=%q", cnHeaders["X-IDE-Type"], cnHeaders["X-IDE-Name"], cnHeaders["X-IDE-Version"])
 	}
 	if cnHeaders["X-Domain"] != "copilot.tencent.com" {
@@ -110,13 +110,13 @@ func TestCodebuddyHeaders_ChannelVerification(t *testing.T) {
 	if cnHeaders["X-Stainless-Lang"] != "js" || cnHeaders["X-Stainless-Runtime"] != "node" {
 		t.Errorf("cn Stainless headers mismatch: lang=%q runtime=%q", cnHeaders["X-Stainless-Lang"], cnHeaders["X-Stainless-Runtime"])
 	}
-	// Read off a real 2.179.3 run: SDK 7.39.0, the launcher's bundled node, and
+	// Read off a real 2.190.0 run: SDK 7.39.0, the launcher's bundled node, and
 	// the two agent headers the CLI always sends.
 	if cnHeaders["X-Stainless-Package-Version"] != "7.39.0" {
 		t.Errorf("cn X-Stainless-Package-Version = %q, want 7.39.0", cnHeaders["X-Stainless-Package-Version"])
 	}
-	if cnHeaders["X-Stainless-Runtime-Version"] != "v22.23.3" {
-		t.Errorf("cn X-Stainless-Runtime-Version = %q, want v22.23.3", cnHeaders["X-Stainless-Runtime-Version"])
+	if cnHeaders["X-Stainless-Runtime-Version"] != "v24.21.0" {
+		t.Errorf("cn X-Stainless-Runtime-Version = %q, want v24.21.0", cnHeaders["X-Stainless-Runtime-Version"])
 	}
 	if cnHeaders["X-Agent-Runtime"] != "other" || cnHeaders["X-Agent-Type"] != "main" {
 		t.Errorf("cn agent runtime/type = %q/%q, want other/main", cnHeaders["X-Agent-Runtime"], cnHeaders["X-Agent-Type"])
@@ -132,7 +132,7 @@ func TestCodebuddyHeaders_ChannelVerification(t *testing.T) {
 	}
 
 	// The intl channel does NOT go through codebuddyHeaders: it carries the
-	// WorkBuddy 5.8.4 desktop identity plus the conversation/trace family.
+	// WorkBuddy 5.12.4 desktop identity plus the conversation/trace family.
 	if !isCodebuddyIntlBaseURL(intlCfg.BaseURL) {
 		t.Fatalf("intl base URL %q not recognised as the intl channel", intlCfg.BaseURL)
 	}
@@ -143,7 +143,7 @@ func TestCodebuddyHeaders_ChannelVerification(t *testing.T) {
 	if intlHeaders["User-Agent"] != codebuddyIntlUserAgent {
 		t.Errorf("intl User-Agent = %q, want %q", intlHeaders["User-Agent"], codebuddyIntlUserAgent)
 	}
-	if intlHeaders["X-IDE-Type"] != "WorkBuddy" || intlHeaders["X-IDE-Name"] != "WorkBuddy" || intlHeaders["X-IDE-Version"] != "5.8.4" {
+	if intlHeaders["X-IDE-Type"] != "WorkBuddy" || intlHeaders["X-IDE-Name"] != "WorkBuddy" || intlHeaders["X-IDE-Version"] != "5.12.4" {
 		t.Errorf("intl IDE headers mismatch: type=%q name=%q ver=%q",
 			intlHeaders["X-IDE-Type"], intlHeaders["X-IDE-Name"], intlHeaders["X-IDE-Version"])
 	}

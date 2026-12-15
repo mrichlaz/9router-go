@@ -19,7 +19,7 @@ import (
 // open-sse/executors/codebuddy-intl.js and its unit test. The gateway's channel
 // verification refuses any chat request without the X-Conversation-* family
 // (HTTP 400 code 11128 "conversation id missing"), and the identity has to be
-// the WorkBuddy AI 5.8.4 desktop client — not the CN CLI.
+// the WorkBuddy AI 5.12.4 desktop client — not the CN CLI.
 
 var intlUUID7RE = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 
@@ -279,7 +279,7 @@ func TestForwardCodebuddyIntl_WireHeaders(t *testing.T) {
 	cfg := &providers.ProviderConfig{
 		BaseURL: "https://www.workbuddy.ai/v2/chat/completions",
 		StaticHeaders: map[string]string{
-			"User-Agent":          "WorkBuddy/5.8.4 workbuddy-ai/5.8.4 CLI/2.161.0",
+			"User-Agent":          "WorkBuddy/5.12.4 WorkBuddy AI/5.12.4 CLI/2.181.0",
 			"X-Domain":            "www.workbuddy.ai",
 			"x-requested-with":    "XMLHttpRequest",
 			"x-codebuddy-request": "1",
@@ -306,7 +306,7 @@ func TestForwardCodebuddyIntl_WireHeaders(t *testing.T) {
 	if got := captured.Header.Get("User-Agent"); got != codebuddyIntlUserAgent {
 		t.Errorf("User-Agent = %q, want %q", got, codebuddyIntlUserAgent)
 	}
-	if captured.Header.Get("X-IDE-Type") != "WorkBuddy" || captured.Header.Get("X-IDE-Name") != "WorkBuddy" || captured.Header.Get("X-IDE-Version") != "5.8.4" {
+	if captured.Header.Get("X-IDE-Type") != "WorkBuddy" || captured.Header.Get("X-IDE-Name") != "WorkBuddy" || captured.Header.Get("X-IDE-Version") != "5.12.4" {
 		t.Errorf("X-IDE-* = %q/%q/%q", captured.Header.Get("X-IDE-Type"), captured.Header.Get("X-IDE-Name"), captured.Header.Get("X-IDE-Version"))
 	}
 	if captured.Header.Get("X-Domain") != "www.workbuddy.ai" {
@@ -358,7 +358,7 @@ func TestForwardCodebuddy_RelayKeepsChannel(t *testing.T) {
 	}{
 		{"intl relay", "codebuddy-intl", "https://www.workbuddy.ai", codebuddyIntlUserAgent, true},
 		{"intl alias relay", "cbai", "https://www.workbuddy.ai", codebuddyIntlUserAgent, true},
-		{"cn relay", "codebuddy-cn", "https://copilot.tencent.com", "CLI/2.179.3 CodeBuddy/2.179.3", false},
+		{"cn relay", "codebuddy-cn", "https://copilot.tencent.com", "CLI/2.190.0 CodeBuddy/2.190.0", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var captured *http.Request
