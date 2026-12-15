@@ -9,6 +9,7 @@
   import ClaudeCacheTtl from './quota/ClaudeCacheTtl.svelte'
   import {
     api,
+    type AutoClawCheckinResult,
     type ConnectionUsageResponse,
     type MiniMaxCheckinResult,
     type ProviderConnection,
@@ -17,6 +18,7 @@
   import { PROVIDER_CATALOG } from '../lib/providers'
   import { copyToClipboard } from '../lib/clipboard'
   import { emailPrivacy, formatEmailLabel } from '../lib/privacy'
+  import { moveBeforeInList, moveInList } from '../lib/orderList'
   import Toggle from '../lib/ui/Toggle.svelte'
   import { getIconPath } from './connections/types'
   import EditConnectionModal, { type ConnectionUpdate } from './connections/EditConnectionModal.svelte'
@@ -31,10 +33,12 @@
   import {
     ACCOUNT_PAGE_SIZE_MAX,
     ACCOUNT_PAGE_SIZE_OPTIONS,
+    isConnectionEligibleForBulkEnable,
     ANTIGRAVITY_AMBIGUOUS_PLAN_TIP,
     AUTO_REFRESH_STORAGE_KEY,
     CLAUDE_REFRESH_INTERVAL_MS,
     DEPLETED_QUOTA_THRESHOLD,
+    PROVIDER_ORDER_STORAGE_KEY,
     REFRESH_INTERVAL_MS,
     buildLoadingState,
     calculatePercentage,
@@ -47,6 +51,7 @@
     getConnectionSecondaryLabel,
     getHiddenQuotaRows,
     groupConnectionsByProvider,
+    orderProviderGroups,
     getProviderOptions,
     getQuotaCache,
     getQuotaVisibilityKey,
@@ -101,6 +106,14 @@
   // MiniMax Code daily check-in: last outcome per account + per-row busy flag.
   let minimaxCheckins = $state<Record<string, MiniMaxCheckinResult>>({})
   let minimaxCheckinBusy = $state<Record<string, boolean>>({})
+  // AutoClaw daily sign-in: last manually-claimed outcome per account + busy flag.
+  // Reactive, but written ONLY by the operator's own click below — never by a
+  // mount-time load. The mount load's extra request disturbed the quota fetch
+  // cycle and detached every card button (autoPingSchedule failed 5/5 with
+  // it, passed 5/5 without); a click happens after the cycle settles, so
+  // updating the label then is safe.
+  let autoclawCheckins = $state<Record<string, AutoClawCheckinResult>>({})
+  let autoclawCheckinBusy = $state<Record<string, boolean>>({})
   let autoRefresh = $state(true)
   let hasHydratedAutoRefresh = $state(false)
   let refreshingAll = $state(false)
@@ -133,6 +146,13 @@
 
   // Quota visibility (hidden rows), persisted via /api/settings quotaVisibility
   let quotaVisibility = $state<QuotaVisibility>({})
+  // Provider section order, kept per-browser: which provider the operator cares
+  // about first is a reading preference for this screen, not a gateway policy.
+  // Unknown ids are ignored at render time and new providers append, so a stale
+  // list degrades instead of hiding a section.
+  let providerOrder = $state<string[]>(readProviderOrder())
+  let dragProvider = $state<string | null>(null)
+  let dragTargetProvider = $state<{ id: string; before: boolean } | null>(null)
   type AutoPingProvider = 'claude' | 'codex' | 'commandcode-goat'
   type AutoPingScheduleEntry = AutoPingSchedule | { enabled: false } | unknown
   let autoPingMaps = $state<Record<AutoPingProvider, Record<string, boolean>>>({
@@ -248,7 +268,7 @@
     return getPlanBadge(quotaData[connectionId]?.raw)
   }
 
-  let resetRequest = $state<{ kind: 'codex' | 'glm'; conn: ProviderConnection | null; n: number }>({
+  let resetRequest = $state<{ kind: 'codex' | 'glm' | 'zcode'; conn: ProviderConnection | null; n: number }>({
     kind: 'codex',
     conn: null,
     n: 0,
@@ -256,6 +276,7 @@
 
   let resetCreditConsuming = $state(false)
   let glmResetCardConsuming = $state(false)
+  let zcodeClaimConsuming = $state(false)
 
   function openResetCredits(conn: ProviderConnection) {
     resetRequest = { kind: 'codex', conn, n: resetRequest.n + 1 }
@@ -263,6 +284,10 @@
 
   function openGlmResetCards(conn: ProviderConnection) {
     resetRequest = { kind: 'glm', conn, n: resetRequest.n + 1 }
+  }
+
+  function openZcodeClaims(conn: ProviderConnection) {
+    resetRequest = { kind: 'zcode', conn, n: resetRequest.n + 1 }
   }
 
 
@@ -454,6 +479,35 @@
     }
   }
 
+  // AutoClaw daily sign-in claim. Manual by design (see the endpoints
+  // comment): the operator claims one account with one click — no
+  // background polling reaches the vendor, and no mount-time ledger read
+  // either (it disturbed the quota cycle; see the state comment above).
+  async function checkInAutoClawNow(conn: ProviderConnection): Promise<void> {
+    if (autoclawCheckinBusy[conn.id]) return
+    autoclawCheckinBusy = { ...autoclawCheckinBusy, [conn.id]: true }
+    try {
+      const result = await api.autoClawCheckinNow(conn.id)
+      autoclawCheckins = { ...autoclawCheckins, [conn.id]: result }
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err)
+      autoclawCheckins = {
+        ...autoclawCheckins,
+        [conn.id]: {
+          outcome: 'failed',
+          credit: 0,
+          message,
+          provider: conn.provider,
+          account: conn.name || conn.email || conn.id,
+          accountId: conn.id,
+          checkedAt: new Date().toISOString(),
+        },
+      }
+    } finally {
+      autoclawCheckinBusy = { ...autoclawCheckinBusy, [conn.id]: false }
+    }
+  }
+
   async function checkInMiniMaxNow(conn: ProviderConnection): Promise<void> {
     if (minimaxCheckinBusy[conn.id]) return
     minimaxCheckinBusy = { ...minimaxCheckinBusy, [conn.id]: true }
@@ -549,6 +603,12 @@
       connections = connections.map((c) =>
         c.id === id ? { ...c, isActive: nextActive ? 1 : 0 } : c,
       )
+      // A toggle changes what the row's quota means: a newly enabled account
+      // has no reading yet, and a disabled one stops spending. Refetch this
+      // row now instead of leaving it empty or stale until auto-refresh
+      // (9router-pro v0.5.109-pro.16).
+      const toggled = connections.find((c) => c.id === id)
+      if (toggled) await fetchQuota(toggled.id, toggled.provider, { force: true })
     } catch (error) {
       console.error('Error updating connection status:', error)
     } finally {
@@ -569,6 +629,15 @@
           }),
         ),
       )
+      // Refetch every toggled row now: newly enabled rows used to stay
+      // quota-empty until the auto-refresh tick (9router-pro
+      // v0.5.109-pro.16).
+      await Promise.all(
+        targetIds.map(async (id) => {
+          const conn = connections.find((c) => c.id === id)
+          if (conn) await fetchQuota(conn.id, conn.provider, { force: true })
+        }),
+      )
     } catch (error) {
       console.error('Error bulk toggling connections:', error)
     } finally {
@@ -585,7 +654,7 @@
 
   function handleEnableAvailable(): void {
     const ids = connections
-      .filter((c) => !isActiveConn(c) && !isConnectionDepleted(c))
+      .filter((c) => !isActiveConn(c) && isConnectionEligibleForBulkEnable(c, quotaData))
       .map((c) => c.id)
     void bulkSetActive(ids, true)
   }
@@ -661,7 +730,9 @@
   // Group the sorted rows by provider so the tracker reads as collapsible
   // sections instead of one long flat list. Until the operator toggles a
   // section, the first provider opens and the rest start collapsed.
-  let groupedConnections = $derived(groupConnectionsByProvider(sortedConnections))
+  let groupedConnections = $derived(
+    orderProviderGroups(groupConnectionsByProvider(sortedConnections), providerOrder),
+  )
   let collapsedProviders = $state<Record<string, boolean> | null>(null)
   let groupCollapsed = $derived.by<Record<string, boolean>>(() => {
     if (collapsedProviders !== null) return collapsedProviders
@@ -674,6 +745,73 @@
   function toggleProviderGroup(provider: string): void {
     const base = groupCollapsed
     collapsedProviders = { ...base, [provider]: !base[provider] }
+  }
+
+  // ─── Provider section order ────────────────────────────────────────────────
+  function readProviderOrder(): string[] {
+    try {
+      const raw = window.localStorage.getItem(PROVIDER_ORDER_STORAGE_KEY)
+      const parsed: unknown = raw ? JSON.parse(raw) : null
+      if (!Array.isArray(parsed)) return []
+      return parsed.filter((id): id is string => typeof id === 'string')
+    } catch {
+      // A corrupt entry must not break the page: no saved order reads the same
+      // as a never-arranged one.
+      return []
+    }
+  }
+  function saveProviderOrder(next: string[]): void {
+    providerOrder = next
+    try {
+      window.localStorage.setItem(PROVIDER_ORDER_STORAGE_KEY, JSON.stringify(next))
+    } catch {
+      // Private mode or a full quota: the sections still reorder for this visit.
+    }
+  }
+  // The rendered list is the arrangement's source of truth: it already carries
+  // every provider on screen in the operator's saved order, so a move is one
+  // step over the list they can see and the result is saved whole.
+  function currentProviderList(): string[] {
+    return groupedConnections.map((group) => group.provider)
+  }
+  function moveProvider(provider: string, delta: -1 | 1): void {
+    const list = currentProviderList()
+    if (list.indexOf(provider) < 0) return
+    saveProviderOrder(moveInList(list, provider, delta))
+  }
+  function startProviderDrag(event: DragEvent, provider: string): void {
+    dragProvider = provider
+    dragTargetProvider = null
+    if (event.dataTransfer) {
+      event.dataTransfer.effectAllowed = 'move'
+      event.dataTransfer.setData('text/plain', provider)
+    }
+  }
+  // Which half of the header the pointer is over decides whether the section
+  // lands above or below it, which is the only drop feedback the list needs.
+  function trackProviderDrop(event: DragEvent, provider: string): void {
+    if (!dragProvider || dragProvider === provider) return
+    event.preventDefault()
+    if (event.dataTransfer) event.dataTransfer.dropEffect = 'move'
+    const rect = (event.currentTarget as HTMLElement).getBoundingClientRect()
+    dragTargetProvider = { id: provider, before: event.clientY < rect.top + rect.height / 2 }
+  }
+  function leaveProviderDrop(event: DragEvent, provider: string): void {
+    const row = event.currentTarget as HTMLElement
+    if (dragTargetProvider?.id === provider && !row.contains(event.relatedTarget as Node | null)) {
+      dragTargetProvider = null
+    }
+  }
+  function dropOnProvider(event: DragEvent, provider: string): void {
+    if (!dragProvider) return
+    event.preventDefault()
+    const before = dragTargetProvider?.id === provider ? dragTargetProvider.before : true
+    saveProviderOrder(moveBeforeInList(currentProviderList(), dragProvider, provider, before))
+    endProviderDrag()
+  }
+  function endProviderDrag(): void {
+    dragProvider = null
+    dragTargetProvider = null
   }
 
   let hasEligibleConnections = $derived(totals.eligibleConnections > 0)
@@ -808,6 +946,10 @@
 
     mounted = true
     void loadMiniMaxCheckins()
+    // No AutoClaw ledger load here: the extra request on mount disturbed the
+    // quota fetch cycle enough to detach every card button (autoPingSchedule
+    // failed 5/5 with it, 5/5 without). The Claim label starts idle and is
+    // filled by the operator's own click result.
 
     // Pause auto-refresh when tab hidden (Page Visibility API)
     function handleVisibilityChange(): void {
@@ -905,31 +1047,87 @@
   {:else}
     <!-- Provider groups: collapsible sections, two columns per section -->
     <div class="space-y-5">
-      {#each groupedConnections as group (group.provider)}
+      {#each groupedConnections as group, groupIndex (group.provider)}
         <section>
-          <button
-            type="button"
-            onclick={() => toggleProviderGroup(group.provider)}
-            aria-expanded={!groupCollapsed[group.provider]}
-            class="mb-3 flex w-full items-center gap-2 rounded-lg px-1 py-1 text-left transition-colors hover:text-primary"
+          <!-- The section header is both the collapse toggle and the drag target:
+               the handle on the left starts a drag, the rest of the row toggles.
+               A drop lands the dragged section above or below this one. -->
+          <div
+            class="group/header relative mb-3 flex items-center gap-1 rounded-lg px-1 py-1 {dragProvider ===
+            group.provider
+              ? 'opacity-40'
+              : ''}"
+            data-provider={group.provider}
+            ondragover={(event) => trackProviderDrop(event, group.provider)}
+            ondragleave={(event) => leaveProviderDrop(event, group.provider)}
+            ondrop={(event) => dropOnProvider(event, group.provider)}
           >
+            {#if dragTargetProvider?.id === group.provider && dragProvider !== group.provider}
+              <div
+                class="pointer-events-none absolute inset-x-0 h-0.5 bg-primary {dragTargetProvider?.before
+                  ? 'top-0'
+                  : 'bottom-0'}"
+              ></div>
+            {/if}
             <span
-              class="material-symbols-outlined text-lg text-text-muted transition-transform {groupCollapsed[
-                group.provider
-              ]
-                ? ''
-                : 'rotate-90'}"
+              class="material-symbols-outlined cursor-grab text-[15px] text-text-subtle active:cursor-grabbing"
+              title="Drag to reorder"
+              aria-hidden="true"
+              draggable="true"
+              ondragstart={(event) => startProviderDrag(event, group.provider)}
+              ondragend={endProviderDrag}>drag_indicator</span
             >
-              chevron_right
-            </span>
-            <img src={getIconPath(group.provider)} alt="" class="h-5 w-5 rounded" />
-            <span class="text-sm font-semibold text-text-main">{providerLabel(group.provider)}</span>
-            <span
-              class="rounded-full bg-surface-2 px-2 py-0.5 text-[11px] font-medium text-text-muted"
+            <button
+              type="button"
+              onclick={() => toggleProviderGroup(group.provider)}
+              aria-expanded={!groupCollapsed[group.provider]}
+              class="flex min-w-0 flex-1 items-center gap-2 rounded-lg py-0.5 text-left transition-colors hover:text-primary"
             >
-              {group.connections.length}
-            </span>
-          </button>
+              <span
+                class="material-symbols-outlined text-lg text-text-muted transition-transform {groupCollapsed[
+                  group.provider
+                ]
+                  ? ''
+                  : 'rotate-90'}"
+              >
+                chevron_right
+              </span>
+              <img src={getIconPath(group.provider)} alt="" class="h-5 w-5 rounded" />
+              <span class="truncate text-sm font-semibold text-text-main"
+                >{providerLabel(group.provider)}</span
+              >
+              <span
+                class="rounded-full bg-surface-2 px-2 py-0.5 text-[11px] font-medium text-text-muted"
+              >
+                {group.connections.length}
+              </span>
+            </button>
+            <!-- Arrow buttons are the keyboard path: a drag is mouse-only. -->
+            <div
+              class="flex items-center gap-0.5 opacity-0 transition-opacity group-hover/header:opacity-100 focus-within:opacity-100"
+            >
+              <button
+                type="button"
+                title="Move {providerLabel(group.provider)} up"
+                aria-label="Move {providerLabel(group.provider)} up"
+                disabled={groupIndex === 0}
+                onclick={() => moveProvider(group.provider, -1)}
+                class="rounded p-0.5 text-text-subtle transition-colors hover:text-primary disabled:cursor-default disabled:opacity-30 disabled:hover:text-text-subtle"
+              >
+                <span class="material-symbols-outlined text-[16px]">arrow_upward</span>
+              </button>
+              <button
+                type="button"
+                title="Move {providerLabel(group.provider)} down"
+                aria-label="Move {providerLabel(group.provider)} down"
+                disabled={groupIndex === groupedConnections.length - 1}
+                onclick={() => moveProvider(group.provider, 1)}
+                class="rounded p-0.5 text-text-subtle transition-colors hover:text-primary disabled:cursor-default disabled:opacity-30 disabled:hover:text-text-subtle"
+              >
+                <span class="material-symbols-outlined text-[16px]">arrow_downward</span>
+              </button>
+            </div>
+          </div>
           {#if !groupCollapsed[group.provider]}
             {#if group.provider === 'claude'}
               <div class="mb-3">
@@ -1103,6 +1301,24 @@
                   </button>
                 {/if}
 
+                {#if conn.provider === 'zcode'}
+                  {@const claimableObj = (quota?.raw as { claimable?: { planId: string; name: string }[] } | undefined)?.claimable}
+                  {@const claimableCount = claimableObj?.length ?? 0}
+                  <button
+                    type="button"
+                    disabled={isLoading || rowBusy || zcodeClaimConsuming}
+                    onclick={() => openZcodeClaims(conn)}
+                    aria-label="Claim a ZCode plan"
+                    title={claimableCount > 0
+                      ? `Claim a ZCode plan (${claimableCount} available)`
+                      : 'Check claimable ZCode plans'}
+                    class="flex h-11 sm:h-8 min-w-10 items-center justify-center gap-1 rounded-lg border px-2 text-[11px] font-medium tabular-nums transition-colors disabled:cursor-not-allowed disabled:opacity-60 {claimableCount > 0 ? 'border-primary/30 bg-primary/5 text-primary hover:bg-primary/10' : 'border-border-subtle bg-surface-2 text-text-muted'}"
+                  >
+                    <span class="material-symbols-outlined text-[15px]">redeem</span>
+                    <span>{claimableCount}</span>
+                  </button>
+                {/if}
+
                 {#if (conn.provider === 'minimax-code' || conn.provider === 'minimax-code-global') && conn.authType === 'oauth'}
                   {@const ci = minimaxCheckins[conn.id]}
                   {@const ciBusy = minimaxCheckinBusy[conn.id] === true}
@@ -1129,6 +1345,35 @@
                       {ciBusy ? 'progress_activity' : 'event_available'}
                     </span>
                     <span>{ciLabel}</span>
+                  </button>
+                {/if}
+
+                {#if conn.provider === 'autoclaw' && conn.authType === 'oauth'}
+                  {@const aci = autoclawCheckins[conn.id]}
+                  {@const aciBusy = autoclawCheckinBusy[conn.id] === true}
+                  {@const aciLabel = aci
+                    ? aci.outcome === 'claimed' || aci.outcome === 'done'
+                      ? `+${aci.credit}`
+                      : aci.outcome
+                    : 'Claim'}
+                  <button
+                    type="button"
+                    disabled={isLoading || rowBusy || aciBusy}
+                    onclick={() => checkInAutoClawNow(conn)}
+                    aria-label="AutoClaw daily sign-in claim"
+                    title={aci
+                      ? `Daily sign-in: ${aci.outcome}${aci.message ? ` — ${aci.message}` : ''}`
+                      : "Claim today's AutoClaw sign-in credits"}
+                    class="flex h-11 sm:h-8 min-w-10 items-center justify-center gap-1 rounded-lg border px-2 text-[11px] font-medium tabular-nums transition-colors disabled:cursor-not-allowed disabled:opacity-60 {aci && (aci.outcome === 'claimed' || aci.outcome === 'done')
+                      ? 'border-primary/30 bg-primary/5 text-primary hover:bg-primary/10'
+                      : aci && aci.outcome === 'failed'
+                        ? 'border-red-500/30 bg-red-500/5 text-red-600 dark:text-red-400'
+                        : 'border-border-subtle bg-surface-2 text-text-muted'}"
+                  >
+                    <span class="material-symbols-outlined text-[15px] {aciBusy ? 'animate-spin' : ''}">
+                      {aciBusy ? 'progress_activity' : 'event_available'}
+                    </span>
+                    <span>{aciLabel}</span>
                   </button>
                 {/if}
 
@@ -1397,4 +1642,5 @@
   onQuotaRefresh={refreshProvider}
   bind:resetCreditConsuming
   bind:glmResetCardConsuming
+  bind:zcodeClaimConsuming
 />

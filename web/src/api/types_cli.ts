@@ -235,6 +235,8 @@ export interface ConnectionUsageResponse {
   message?: string
   quotas?: Record<string, ConnectionQuotaInfo> | ConnectionQuotaInfo[]
   error?: string
+  /** ZCode-only: plans the account may claim right now (e.g. Weekend Build). */
+  claimable?: ZcodeClaimablePlan[]
 }
 
 // Usage dashboard (Details section): heatmap cells, lifetime cards, node health.
@@ -384,6 +386,30 @@ export interface GLMResetCardRedeemResponse {
   type: string
   requestId: string
   error?: string
+}
+
+// ZCode claimable plan campaign (e.g. Weekend Build). Mirrors the Go
+// zcodeClaimablePlan and zcodeClaimResult types.
+export interface ZcodeClaimablePlan {
+  planId: string
+  name: string
+  description?: string
+  priority: number
+  totalTokens: number
+  allowanceDay?: number
+  period?: string
+}
+
+export interface ZcodeClaimableResponse {
+  connectionId: string
+  plans: ZcodeClaimablePlan[]
+}
+
+export interface ZcodeClaimResponse {
+  claimed: boolean
+  planId: string
+  code: number
+  message?: string
 }
 
 export interface FreebuffSessionSwitchResponse {
@@ -769,6 +795,19 @@ export interface MiniMaxCheckinResult {
   outcome: 'claimed' | 'done' | 'inactive' | 'ineligible' | 'failed'
   credit: number
   streak: number
+  message?: string
+  provider: string
+  account: string
+  accountId: string
+  checkedAt: string
+}
+
+// One AutoClaw account's last daily sign-in outcome. Mirrors
+// internal/autoclawcheckin.Result. AutoClaw has no background loop: this is
+// recorded only when the operator presses Claim in the Quota Tracker.
+export interface AutoClawCheckinResult {
+  outcome: 'claimed' | 'done' | 'inactive' | 'ineligible' | 'failed'
+  credit: number
   message?: string
   provider: string
   account: string

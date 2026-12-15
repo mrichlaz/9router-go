@@ -28,7 +28,14 @@ var modelsListURL = map[string]string{
 	// Helbi answers 401 without a key, so the live catalogue is reachable only
 	// from a stored connection — the same keyed contract as sumopod.
 	"helbi": "https://api.helbi.id/v1/models",
-	"nous":  "https://inference-api.nousresearch.com/v1/models",
+	// TOTU AI is a NewAPI gateway on the same keyed /v1/models contract.
+	"totu-ai": "https://totu-ai.com/v1/models",
+	// Nodecode serves public model metadata at /v1/models (https://nodecode.ai/cyber).
+	"nodecode": "https://api.nodecode.ai/v1/models",
+	// OrcaRouter serves the whole upstream catalog under provider-prefixed
+	// ids, and its /v1/models requires the key (same contract as sumopod).
+	"orcarouter": "https://api.orcarouter.ai/v1/models",
+	"nous":       "https://inference-api.nousresearch.com/v1/models",
 	// Command Code publishes its whole Provider API catalogue on the standard
 	// OpenAI /v1/models shape, keyless: every id it sells, the free tiers
 	// included (reflection/beam:free, stealth/glyph-cluster:free,
@@ -67,6 +74,7 @@ var modelsListURL = map[string]string{
 	// carry 11 and 8 static rows against 84 and 23 live ones. openrouter
 	// already had a web modelsFetcher for its free tier, but no backend entry,
 	// so its "Check Latest Models" button never rendered.
+	// TOTU AI is a NewAPI gateway on the same keyed /v1/models contract.
 	"vercel-ai-gateway": "https://ai-gateway.vercel.sh/v1/models",
 	"chutes":            "https://llm.chutes.ai/v1/models",
 	"nvidia":            "https://integrate.api.nvidia.com/v1/models",

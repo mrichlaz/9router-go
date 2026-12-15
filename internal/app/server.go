@@ -19,6 +19,7 @@ import (
 	"9router/proxy/internal/handlers/chat"
 	"9router/proxy/internal/handlers/dashboard"
 	"9router/proxy/internal/headroom"
+	"9router/proxy/internal/healthz"
 	"9router/proxy/internal/minimaxcheckin"
 	"9router/proxy/internal/providers"
 	"9router/proxy/internal/proxy/executor"
@@ -133,6 +134,10 @@ func ProvideServer(p ServerParams) *http.Server {
 			startQoderCheckin(shutdown.Context(), p.Repo, config.ResolveDataDir())
 			// Claim MiniMax Code daily check-in credits on the same cadence.
 			startMiniMaxCheckin(shutdown.Context(), p.Repo, config.ResolveDataDir())
+			// AutoClaw has no background loop by design: its daily claim is
+			// operator-triggered from the Quota Tracker (POST
+			// /api/autoclaw/checkins/{connectionId}), so no client polling
+			// pattern a WAF could flag as bot traffic accumulates here.
 			db.StartRetentionLoop(shutdown.Context(), p.Repo, db.DefaultRequestDetailRetention)
 			// The Gemini Web session cookie is renewed by the site every few
 			// minutes, and the renewed value is what keeps a signed-in
@@ -145,8 +150,13 @@ func ProvideServer(p ServerParams) *http.Server {
 			// after; a cold live feed on a slow upstream used to put 3-24s on
 			// that first request.
 			startLiveCatalogPrewarm(shutdown.Context(), p.Repo, p.ChatHandler)
+			startCLIVersionRefresh(shutdown.Context())
 			startUptimeHeartbeat(shutdown.Context(), p.Repo)
 			startHeadroomOnBoot(p.Repo, config.ResolveDataDir())
+			// The local health surface: a stall recorder that keeps /health
+			// honest, and a sweep over this machine's own provider nodes.
+			healthz.StartStallRecorder(shutdown.Context())
+			healthz.StartNodeSweep(shutdown.Context(), p.Repo)
 			// The expose tunnels are supervised for the life of the process:
 			// an enabled tunnel resumes on boot and recovers after sleep, a
 			// network change, or cloudflared exiting. The gates read the
@@ -162,6 +172,10 @@ func ProvideServer(p ServerParams) *http.Server {
 			// It is started here rather than in a provider because it must run
 			// before the server accepts traffic but after the database is up.
 			stopAudit = startAuditTrail(p.Repo)
+			// One full database snapshot per calendar day while the operator
+			// leaves auto-backup on (it is on by default). The first pass runs
+			// at boot so a daily restart still keeps one per day.
+			dashboard.StartAutoBackupLoop(shutdown.Context(), p.Repo)
 
 			log.Printf("9router-go Proxy (%s) starting on port %d", updater.CurrentVersion, p.Config.Port)
 

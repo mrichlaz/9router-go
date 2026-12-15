@@ -16,7 +16,9 @@ import (
 	"9router/proxy/internal/auth"
 	"9router/proxy/internal/config"
 	"9router/proxy/internal/db"
+	"9router/proxy/internal/handlers/sso"
 	"9router/proxy/internal/handlerutil"
+	"9router/proxy/internal/pricing"
 	"9router/proxy/internal/thinking"
 )
 
@@ -37,7 +39,7 @@ const (
 // tokenVersion is the session revocation epoch: a client that could write it
 // could resurrect every token a password change revoked, which is the one
 // property the epoch exists to guarantee.
-var protectedSettingKeys = []string{"password", "tokenVersion", "mitmSudoEncrypted"}
+var protectedSettingKeys = []string{"password", "tokenVersion", "mitmSudoEncrypted", "ssoLastTestOk"}
 
 // writePlainError answers with Next's flat { error: "message" } shape instead of
 // the OpenAI-style envelope, because the dashboard UI reads data.error as text.
@@ -191,6 +193,30 @@ func (h *DashboardHandler) HandleUpdateSettings(w http.ResponseWriter, r *http.R
 			delete(updates, key)
 		}
 	}
+	// SSO-only gate (9router-pro v0.5.109-pro.16): an SSO-only mode or any
+	// IdP-field change must describe a configuration that passed a
+	// connection test, because the write can disable password login and lock
+	// the operator out. The gate reads the merged result — the stored value
+	// stands in for a field the payload omits (a blank oidcClientSecret was
+	// just dropped above), so a save that keeps the stored secret still
+	// matches the fingerprint the test recorded.
+	if sso.NeedsSSOGate(updates) {
+		current, err := h.Repo.GetSettingsRaw()
+		if err != nil || current == nil {
+			current = map[string]any{}
+		}
+		merged := make(map[string]any, len(current)+len(updates))
+		for key, value := range current {
+			merged[key] = value
+		}
+		for key, value := range updates {
+			merged[key] = value
+		}
+		if err := sso.CheckSSOOnlyGate(merged); err != nil {
+			handlerutil.WriteJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
 	previousLogo, clearLogo := logoClearedByUpdate(h, updates)
 	if err := h.Repo.UpdateSettingsRaw(updates); err != nil {
 		handlerutil.WriteJSONError(w, http.StatusInternalServerError, err.Error())
@@ -217,6 +243,11 @@ func (h *DashboardHandler) HandleUpdateSettings(w http.ResponseWriter, r *http.R
 		if s, err := h.Repo.GetSettings(); err == nil && s != nil {
 			h.TokenSaver.UpdateFromSettings(s)
 		}
+	}
+	// The operator price overlay rides the settings row, so a pricing write
+	// replaces the layer cost accounting and /v1/models resolve against.
+	if s, err := h.Repo.GetSettings(); err == nil && s != nil {
+		pricing.SetUserPricingOverrides(s.UserModelPricing)
 	}
 
 	updated, err := h.Repo.GetSettingsRaw()
@@ -408,6 +439,9 @@ func sanitizeSettings(raw map[string]any) map[string]any {
 	for _, key := range secretSettingKeys {
 		delete(out, key)
 	}
+	// ssoLastTestOk is server-managed: the dashboard neither needs it nor may
+	// read it back, so a client cannot learn (or replay) a recorded pass.
+	delete(out, sso.SSOLastTestOKKey)
 	sanitizeNavVisibility(out)
 	sanitizeDisplayCurrency(out)
 	sanitizeWhitelabel(out)

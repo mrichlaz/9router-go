@@ -176,11 +176,14 @@ var (
 	awsAccessKeyRe = regexp.MustCompile(`\bA[KS]IA[0-9A-Z]{16}\b`)
 
 	// bearerTokenRe keeps the scheme so a masked header still reads as a
-	// header. Only a 16+ character credential behind the scheme is a match;
-	// "Bearer abc" in prose is not. Trailing = padding is part of the match:
-	// a base64 token's padding is credential bytes, and a mask that stops
-	// before it writes the padding into the forwarded prompt.
-	bearerTokenRe = regexp.MustCompile(`(?i)(\bbearer\s+)[A-Za-z0-9._~+/-]{16,}={0,2}`)
+	// header. Any value behind the scheme is masked, not only a 16+ character
+	// one: the reference (OmniRoute src/lib/logPayloads.ts redactPayload) masks
+	// whatever follows "Bearer " unconditionally, and a short token — a
+	// hand-made test key, a truncated paste — is a credential the length gate
+	// used to wave through into the stored log. Trailing = padding is part of
+	// the match: a base64 token's padding is credential bytes, and a mask that
+	// stops before it writes the padding into the forwarded prompt.
+	bearerTokenRe = regexp.MustCompile(`(?i)(\bbearer\s+)[A-Za-z0-9._~+/-]{1,}={0,2}`)
 	// labelledSecretRe matches a key/value assignment whose key names a
 	// credential field. Group 1 is the label through the separator; group 2 is
 	// the value, which is what redactKeepLabel masks. The value class omits
@@ -238,10 +241,13 @@ func run(detectors []detector, text string) []Finding {
 
 // maskFindings rewrites text with every finding's span replaced by its redaction.
 // Overlapping spans are merged first: two matches that overlap would otherwise
-// corrupt the offsets and drop or duplicate text.
-func maskFindings(text string, findings []Finding) string {
+// corrupt the offsets and drop or duplicate text. It returns the rewritten
+// text and the original values that were actually replaced, in order — the
+// values the inbound tap masked, which the response path restores when the
+// provider echoes one back.
+func maskFindings(text string, findings []Finding) (string, []string) {
 	if len(findings) == 0 {
-		return text
+		return text, nil
 	}
 	sorted := append([]Finding(nil), findings...)
 	for i := 1; i < len(sorted); i++ {
@@ -250,6 +256,7 @@ func maskFindings(text string, findings []Finding) string {
 		}
 	}
 
+	var applied []string
 	var b strings.Builder
 	b.Grow(len(text))
 	cursor := 0
@@ -259,10 +266,11 @@ func maskFindings(text string, findings []Finding) string {
 		}
 		b.WriteString(text[cursor:f.Start])
 		b.WriteString(f.Redacted)
+		applied = append(applied, text[f.Start:f.End])
 		cursor = f.End
 	}
 	b.WriteString(text[cursor:])
-	return b.String()
+	return b.String(), applied
 }
 
 // luhn validates a digit string against the Luhn checksum, used for both card

@@ -12,6 +12,9 @@ func RegisterAll() {
 	Register("agnes", func() Executor { return ForwardOpenAI })
 	Register("deepseek", func() Executor { return ForwardOpenAI })
 	Register("sumopod", func() Executor { return ForwardOpenAI })
+	Register("totu-ai", func() Executor { return ForwardOpenAI })
+	Register("nodecode", func() Executor { return ForwardOpenAI })
+	Register("orcarouter", func() Executor { return ForwardOpenAI })
 	Register("helbi", func() Executor { return ForwardOpenAI })
 	Register("deeprelay", func() Executor { return ForwardOpenAI })
 	Register("groq", func() Executor { return ForwardOpenAI })
@@ -48,6 +51,11 @@ func RegisterAll() {
 	Register("byteplus", func() Executor { return ForwardOpenAI })
 	Register("codebuddy-cn", func() Executor { return ForwardCodebuddyCNWithTelemetry })
 	Register("codebuddy-intl", func() Executor { return ForwardCodebuddyCN })
+	// WorkBuddy (Tencent) — OpenAI-compatible gateway that rejects agent-client
+	// identities and replay turn shapes, so it needs the body repairs and the
+	// derived attribution headers before the standard forward (upstream
+	// decolua/9router 91c02d64).
+	Register("workbuddy", func() Executor { return ForwardWorkBuddy })
 	Register("gitlab", func() Executor { return ForwardOpenAI })
 	Register("glm-cn", func() Executor { return ForwardZai })
 	Register("glm", func() Executor { return ForwardZai })
@@ -63,6 +71,11 @@ func RegisterAll() {
 	Register("claude", func() Executor { return ForwardOpenAI })
 	Register("perplexity-agent", func() Executor { return ForwardCodex })
 	Register("codex", func() Executor { return ForwardCodex })
+	// ChatGPT (plan) — "Sign in with ChatGPT" (SIWC) plan-usage traffic on the
+	// public Responses API. Its own executor, not ForwardCodex: different
+	// endpoint, different quota, and the plan-scope gate plus the preview
+	// request shape have no Codex counterpart (upstream decolua/9router 91c02d64).
+	Register("chatgpt", func() Executor { return ForwardChatGptPlan })
 	Register("grok-cli", func() Executor { return ForwardGrokCLI })
 	Register("iflow", func() Executor { return ForwardIflow })
 	Register("kimchi", func() Executor { return ForwardKimchi })
@@ -102,6 +115,10 @@ func RegisterAll() {
 	// agy-acp drives the official agy CLI over Agent Client Protocol (stdio
 	// JSON-RPC). It is distinct from the HTTP antigravity provider.
 	Register("agy-acp", func() Executor { return ForwardAGYACP })
+	// opencode-acp drives the official OpenCode CLI over Agent Client
+	// Protocol (stdio JSON-RPC). It is distinct from the HTTP opencode,
+	// opencode-go and opencode-zen providers.
+	Register("opencode-acp", func() Executor { return ForwardOpenCodeACP })
 	Register("autoclaw", func() Executor { return ForwardAutoclaw })
 	// Vertex AI: the registry entries carried no executor, so every request
 	// POSTed an OpenAI body at aiplatform.googleapis.com, which serves neither

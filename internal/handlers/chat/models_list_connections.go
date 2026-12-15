@@ -65,6 +65,18 @@ func (h *ChatHandler) appendConnectionModels(
 	}
 
 	ids := connData.EnabledModels()
+	// Azure deployment pools publish the pooled deployment names as the
+	// connection's model ids (upstream buildModelsList, 0641ab75): the
+	// deployment IS the model on this provider.
+	if providerID == "azure" {
+		var sharedPSD shared.ConnectionData
+		if conn != nil && conn.Data != "" {
+			_ = json.Unmarshal([]byte(conn.Data), &sharedPSD)
+		}
+		if pool := providers.GetAzureDeploymentPool(sharedPSD.ProviderSpecificData); len(pool) > 0 {
+			ids = pool
+		}
+	}
 	hasExplicitEnabledModels := len(ids) > 0
 	var pinnedSet map[string]bool
 	if hasExplicitEnabledModels {
@@ -244,6 +256,11 @@ func (h *ChatHandler) appendConnectionModels(
 		live, hasLive := liveByID[modelID]
 
 		ctxLen, maxOut := declaredCtxLen, declaredMaxOut
+		// A custom gateway's catalog entry is keyed by its public prefix, not
+		// by the node's storage id the caps chain is addressed with (upstream
+		// decolua/9router#a0cf3dd6 catalogProvider). It runs before that chain
+		// so the substring table's floor cannot claim the gap first.
+		ctxLen, maxOut = fillCatalogLimitsByPrefix(ctxLen, maxOut, fullID)
 		// A live catalogue that states its own limits outranks every static
 		// table: it describes the exact model this account may run, down to
 		// the window the provider will actually accept. Kiro's resolver only
@@ -267,6 +284,10 @@ func (h *ChatHandler) appendConnectionModels(
 		if maxOut == 0 {
 			maxOut = caps.MaxOutput
 		}
+		// A custom gateway's catalog entry is keyed by its public prefix, not
+		// by the node's storage id the caps chain used (upstream catalogProvider).
+		// It runs before the substring table so the table's floor cannot claim
+		// the gap first.
 		ctxLen, maxOut = fillTokenLimitGaps(ctxLen, maxOut, modelID, fullID)
 		// A live resolver may publish its own capability block (kiro does:
 		// {thinking, agentic}). Upstream then uses that block verbatim and

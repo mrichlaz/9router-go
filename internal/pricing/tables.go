@@ -168,6 +168,15 @@ var (
 
 	// providerPricing overrides the canonical table for one gateway.
 	providerPricing = map[string]map[string]ModelPricing{
+		// MiniMax direct API-key pricing for M4 (upstream 7bf4dac6). Keyed by
+		// provider so the rate resolves before the synced catalog, which may
+		// carry another gateway's numbers for the same id.
+		"minimax": {
+			"MiniMax-M4": {InputPer1M: 0.80, OutputPer1M: 3.10, CachedPer1M: 0.05, ReasoningPer1M: 3.10},
+		},
+		"minimax-cn": {
+			"MiniMax-M4": {InputPer1M: 0.80, OutputPer1M: 3.10, CachedPer1M: 0.05, ReasoningPer1M: 3.10},
+		},
 		"gh": {
 			"gpt-5.3-codex": {InputPer1M: 1.75, OutputPer1M: 14, CachedPer1M: 0.175, ReasoningPer1M: 14, CacheCreationPer1M: 1.75},
 		},
@@ -227,6 +236,8 @@ var (
 			"muse-spark-1.1":                             {InputPer1M: 1.25, OutputPer1M: 4.25, CachedPer1M: 0.15, ReasoningPer1M: 4.25, CacheCreationPer1M: 0},
 			"muse-spark-1.3-contributor":                 {InputPer1M: 0.1, OutputPer1M: 0.2, CachedPer1M: 0.002, ReasoningPer1M: 0.2, CacheCreationPer1M: 0},
 			"muse-spark-1.2-contributor":                 {InputPer1M: 0.1, OutputPer1M: 0.2, CachedPer1M: 0.002, ReasoningPer1M: 0.2, CacheCreationPer1M: 0},
+			"muse-ember-1.0":                             {InputPer1M: 0.1, OutputPer1M: 0.5, CachedPer1M: 0.004, ReasoningPer1M: 0.5, CacheCreationPer1M: 0},
+			"muse-wonder-1.0":                            {InputPer1M: 4, OutputPer1M: 20, CachedPer1M: 0.2, ReasoningPer1M: 20, CacheCreationPer1M: 0},
 			"nvidia/nemotron-3-super-120b-a12b":          {InputPer1M: 0.3, OutputPer1M: 0.9, CachedPer1M: 0.1, ReasoningPer1M: 0.9},
 			"openai/gpt-4o-mini":                         {InputPer1M: 0.15, OutputPer1M: 0.6, CachedPer1M: 0.075, ReasoningPer1M: 0.6},
 			"openai/gpt-5":                               {InputPer1M: 1.25, OutputPer1M: 10, CachedPer1M: 0.125, ReasoningPer1M: 10},

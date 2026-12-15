@@ -87,7 +87,7 @@ func (h *ChatHandler) resolveModelEntryGuarded(ctx context.Context, entry string
 		if h.Repo == nil || visiting[entry] {
 			return nil
 		}
-		if combo, err := h.Repo.GetComboByName(entry); err == nil && combo != nil && combo.Models != "" {
+		if combo, err := h.Repo.GetComboByNameForRequest(ctx, entry); err == nil && combo != nil && combo.Models != "" {
 			subModels := combo.ModelNames()
 			if len(subModels) == 0 {
 				_ = json.Unmarshal([]byte(combo.Models), &subModels)
@@ -107,7 +107,7 @@ func (h *ChatHandler) resolveModelEntryGuarded(ctx context.Context, entry string
 				delete(visiting, entry)
 				if first != nil {
 					first.ComboModels = subModels
-					strat, sticky, judge := h.resolveComboRouting(combo.Name, combo.Strategy)
+					strat, sticky, judge := h.resolveComboRouting(ctx, combo.Name, combo.Strategy)
 					first.Strategy = strat
 					first.StickyLimit = sticky
 					first.JudgeModel = judge
@@ -207,7 +207,50 @@ func (h *ChatHandler) resolveModel(ctx context.Context, modelStr string) (*Model
 		return &ModelInfo{Provider: provider, Model: model}, nil
 	}
 
-	// 2. Check if it's a model alias (e.g., "gpt-4o" -> "openai/gpt-4o")
+	// 2. Check if it's a stored combo name. Combo routing beats an individual
+	// model alias: the cited precedence (OmniRoute src/lib/modelAliasResolver.ts
+	// resolveModelAliasWithSeedFallback) consults getComboByName before the alias
+	// table, so an alias that answered first would hijack the combo's own name —
+	// the client asked for the combo and got one unrelated model. The dashboard's
+	// name guard refuses creating either once the other exists, so the only way
+	// to reach the collision is an import, a backup restore or a hand-edited row,
+	// and that is exactly the case a client cannot work around.
+	if h.Repo != nil {
+		combo, err := h.Repo.GetComboByNameForRequest(ctx, modelStr)
+		if err == nil && combo != nil && combo.Models != "" {
+			modelStrings := combo.ModelNames()
+			if len(modelStrings) == 0 {
+				_ = json.Unmarshal([]byte(combo.Models), &modelStrings)
+			}
+			if len(modelStrings) > 0 {
+				normalizeWebComboSeats(combo.Kind, modelStrings)
+				// Flatten nested combos into concrete leaves so rotation covers
+				// every reachable model (a nested combo entry used to collapse to
+				// its first leaf, so combo-wombo -> free-tier never rotated).
+				flattened, flatErr := h.flattenComboModels(ctx, modelStrings)
+				if flatErr != nil {
+					return nil, flatErr
+				}
+				if len(flattened) > 0 {
+					firstInfo := h.resolveModelEntry(ctx, flattened[0])
+					if firstInfo == nil {
+						firstInfo, _ = h.resolveModel(ctx, flattened[0])
+					}
+					if firstInfo != nil {
+						firstInfo.ComboModels = flattened
+						strat, sticky, judge := h.resolveComboRouting(ctx, combo.Name, combo.Strategy)
+						firstInfo.Strategy = strat
+						firstInfo.StickyLimit = sticky
+						firstInfo.JudgeModel = judge
+						return firstInfo, nil
+					}
+				}
+			}
+		}
+	}
+
+	// 3. Check if it's a model alias (e.g., "gpt-4o" -> "openai/gpt-4o"), now that
+	// no combo owns the name.
 	if h.Repo != nil {
 		aliasTarget, err := h.Repo.GetModelAlias(modelStr)
 		if err == nil && aliasTarget != "" {
@@ -238,41 +281,6 @@ func (h *ChatHandler) resolveModel(ctx context.Context, modelStr string) (*Model
 					Provider: provider,
 					Model:    model,
 				}, nil
-			}
-		}
-	}
-
-	// 3. Check if it's a combo name
-	if h.Repo != nil {
-		combo, err := h.Repo.GetComboByName(modelStr)
-		if err == nil && combo != nil && combo.Models != "" {
-			modelStrings := combo.ModelNames()
-			if len(modelStrings) == 0 {
-				_ = json.Unmarshal([]byte(combo.Models), &modelStrings)
-			}
-			if len(modelStrings) > 0 {
-				normalizeWebComboSeats(combo.Kind, modelStrings)
-				// Flatten nested combos into concrete leaves so rotation covers
-				// every reachable model (a nested combo entry used to collapse to
-				// its first leaf, so combo-wombo -> free-tier never rotated).
-				flattened, flatErr := h.flattenComboModels(ctx, modelStrings)
-				if flatErr != nil {
-					return nil, flatErr
-				}
-				if len(flattened) > 0 {
-					firstInfo := h.resolveModelEntry(ctx, flattened[0])
-					if firstInfo == nil {
-						firstInfo, _ = h.resolveModel(ctx, flattened[0])
-					}
-					if firstInfo != nil {
-						firstInfo.ComboModels = flattened
-						strat, sticky, judge := h.resolveComboRouting(combo.Name, combo.Strategy)
-						firstInfo.Strategy = strat
-						firstInfo.StickyLimit = sticky
-						firstInfo.JudgeModel = judge
-						return firstInfo, nil
-					}
-				}
 			}
 		}
 	}
@@ -404,7 +412,7 @@ func (h *ChatHandler) wireModelForNode(provider, model string) string {
 
 // resolveComboRouting retrieves the routing strategy, sticky limit, and judge model
 // for a combo, prioritizing per-combo settings, then global combo settings, then combo.Strategy.
-func (h *ChatHandler) resolveComboRouting(comboName string, fallbackStrategy string) (strategy string, stickyLimit int, judgeModel string) {
+func (h *ChatHandler) resolveComboRouting(ctx context.Context, comboName string, fallbackStrategy string) (strategy string, stickyLimit int, judgeModel string) {
 	strategy = fallbackStrategy
 	if strategy == "" {
 		strategy = "fallback"
@@ -415,8 +423,8 @@ func (h *ChatHandler) resolveComboRouting(comboName string, fallbackStrategy str
 		return strategy, stickyLimit, ""
 	}
 
-	settings, err := h.Repo.GetSettings()
-	if err != nil || settings == nil {
+	settings := h.settingsForRequest(ctx)
+	if settings == nil {
 		return strategy, stickyLimit, ""
 	}
 

@@ -6,6 +6,7 @@ import (
 
 	"9router/proxy/internal/codexplan"
 	"9router/proxy/internal/handlerutil"
+	"9router/proxy/internal/pricing"
 	json "encoding/json/v2"
 )
 
@@ -38,7 +39,73 @@ func parseSettings(rawData string) (*SettingsData, bool) {
 	applyTotalRequestTimeout(s, raw)
 	applyPerModelRateLimit(s, raw)
 	applyCodexPlanOrder(s, raw)
+	applyUserModelPricing(s, raw)
+	applyAutoBackup(s, raw)
 	return s, true
+}
+
+// applyUserModelPricing reads the operator price overlay (OmniRoute
+// catalogUserPricing.ts pricing source `user`): provider -> model ->
+// {input, output, cached, cache_creation}, the four numeric fields the spec
+// prices. A row that carries none of them is dropped rather than stored as a
+// zero price that would silently cost every request on that model nothing.
+func applyUserModelPricing(s *SettingsData, raw map[string]any) {
+	up, ok := raw["userModelPricing"].(map[string]any)
+	if !ok {
+		return
+	}
+	out := make(map[string]map[string]pricing.ModelPricing, len(up))
+	for provider, models := range up {
+		pm, ok := models.(map[string]any)
+		if !ok {
+			continue
+		}
+		row := make(map[string]pricing.ModelPricing, len(pm))
+		for model, v := range pm {
+			fm, ok := v.(map[string]any)
+			if !ok {
+				continue
+			}
+			p := pricing.ModelPricing{}
+			anySet := false
+			if n, ok := fm["input"].(float64); ok {
+				p.InputPer1M = n
+				anySet = true
+			}
+			if n, ok := fm["output"].(float64); ok {
+				p.OutputPer1M = n
+				anySet = true
+			}
+			if n, ok := fm["cached"].(float64); ok {
+				p.CachedPer1M = n
+				anySet = true
+			}
+			if n, ok := fm["cache_creation"].(float64); ok {
+				p.CacheCreationPer1M = n
+				anySet = true
+			}
+			if anySet {
+				row[model] = p
+			}
+		}
+		if len(row) > 0 {
+			out[provider] = row
+		}
+	}
+	if len(out) > 0 {
+		s.UserModelPricing = out
+	}
+}
+
+// applyAutoBackup reads the daily snapshot knobs. The keep count is clamped
+// at use, not here, so the stored row stays what the operator wrote.
+func applyAutoBackup(s *SettingsData, raw map[string]any) {
+	if v, ok := raw["autoBackupEnabled"].(bool); ok {
+		s.AutoBackupEnabled = v
+	}
+	if v, ok := raw["autoBackupKeep"].(float64); ok {
+		s.AutoBackupKeep = int(v)
+	}
 }
 
 // applyPerModelRateLimit reads the per-model cap block. A value outside its
@@ -80,6 +147,37 @@ func applyPerModelRateLimit(s *SettingsData, raw map[string]any) {
 		}
 	}
 	s.PerModelRateLimit = cfg
+}
+
+// applyCavemanScopes reads the per-key / per-model Caveman overrides. An
+// unset switch or level keeps inheriting the scope below it, so a scope that
+// names only one field is a valid partial override.
+func applyCavemanScopes(s *SettingsData, raw map[string]any) {
+	scopesRaw, ok := raw["cavemanScopes"].(map[string]any)
+	if !ok || len(scopesRaw) == 0 {
+		return
+	}
+	scopes := make(map[string]CavemanScope, len(scopesRaw))
+	for k, v := range scopesRaw {
+		sm, ok := v.(map[string]any)
+		if !ok {
+			continue
+		}
+		scope := CavemanScope{}
+		if b, ok := sm["enabled"].(bool); ok {
+			scope.Enabled = &b
+		}
+		if lvl := handlerutil.GetString(sm, "level"); lvl != "" {
+			scope.Level = lvl
+		}
+		if scope.Enabled == nil && scope.Level == "" {
+			continue
+		}
+		scopes[k] = scope
+	}
+	if len(scopes) > 0 {
+		s.CavemanScopes = scopes
+	}
 }
 
 // applyTotalRequestTimeout reads the end-to-end request bound. A negative value
@@ -172,6 +270,7 @@ func applyPromptSettings(s *SettingsData, raw map[string]any) {
 	if v := handlerutil.GetString(raw, "cavemanPreserveKeywords"); v != "" {
 		s.CavemanPreserveKeywords = v
 	}
+	applyCavemanScopes(s, raw)
 	if v, ok := raw["ponytailEnabled"].(bool); ok {
 		s.PonytailEnabled = v
 	}
@@ -246,6 +345,9 @@ func applyCacheSettings(s *SettingsData, raw map[string]any) {
 	}
 	if v, ok := raw["semanticCacheMaxEntries"].(float64); ok && v > 0 {
 		s.SemanticCacheMaxEntries = int(v)
+	}
+	if v, ok := raw["idempotencyWindowMs"].(float64); ok && v > 0 {
+		s.IdempotencyWindowMs = int(v)
 	}
 	// Only the two known windows are accepted: an unknown value would leave the
 	// head anchors on the default 5m while the dashboard showed something else.

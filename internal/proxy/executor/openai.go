@@ -138,6 +138,9 @@ func ForwardOpenAI(w http.ResponseWriter, req *Request) error {
 	}
 	if req.OnUpstreamError == nil {
 		req.OnUpstreamError = func(status int, detail []byte) ([]byte, bool) {
+			if rewritten, ok := claudeThinkingRecovery(body, status, detail); ok {
+				return rewritten, true
+			}
 			return DowngradeRejectedToolChoice(body, status, detail)
 		}
 	} else {
@@ -146,6 +149,9 @@ func ForwardOpenAI(w http.ResponseWriter, req *Request) error {
 		providerHook := req.OnUpstreamError
 		req.OnUpstreamError = func(status int, detail []byte) ([]byte, bool) {
 			if rewritten, ok := providerHook(status, detail); ok {
+				return rewritten, true
+			}
+			if rewritten, ok := claudeThinkingRecovery(body, status, detail); ok {
 				return rewritten, true
 			}
 			return DowngradeRejectedToolChoice(body, status, detail)
@@ -184,6 +190,12 @@ func ForwardOpenAI(w http.ResponseWriter, req *Request) error {
 	forwardUpstreamResponseHeaders(w, resp.Header)
 
 	if req.IsStream {
+		if isOllamaNDJSONResponse(req.Provider, resp.Header) {
+			// Ollama's native stream is NDJSON, not SSE, so the document branch
+			// below would read the whole 200, fail the JSON parse, and report a
+			// healthy stream as an unusable body (upstream a63ed187).
+			return relayOllamaNDJSON(w, resp.Body, req.ResponseBuf)
+		}
 		streamBody := io.ReadCloser(resp.Body)
 		if !isEventStreamResponse(resp.Header) {
 			// A 200 that is not an event stream is usually one document, not
@@ -246,5 +258,15 @@ func ForwardOpenAI(w http.ResponseWriter, req *Request) error {
 		raw = normalizeMistralVibeCompletion(raw)
 		return jsonResponse(req.Ctx, w, bytes.NewReader(raw), req.TranslateResp, req.ResponseBuf)
 	}
-	return jsonResponse(req.Ctx, w, resp.Body, req.TranslateResp, req.ResponseBuf)
+	buffered := io.ReadCloser(resp.Body)
+	if isEventStreamResponse(resp.Header) {
+		// An SSE-only upstream answered a non-streaming request with an event
+		// stream. Buffering it below must not hang forever when the upstream
+		// stalls mid-stream: the same watchdog the streaming branch arms
+		// bounds every idle gap, and the aborted read surfaces 502 so combo
+		// fallback rotates (#2322).
+		buffered = proxy.NewStallReaderWithContext(req.Ctx, resp.Body, req.Config.ResolveStallTimeout(proxy.ResolveDefaultStallTimeout()), "openai-nonstream")
+		bodyCloser = buffered
+	}
+	return jsonResponse(req.Ctx, w, buffered, req.TranslateResp, req.ResponseBuf)
 }

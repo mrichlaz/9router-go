@@ -3,6 +3,7 @@ package executor
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -77,8 +78,9 @@ func sseStream(o sseStreamOpts) error {
 	// client never sets.
 	if translator.NeedsResponsesBridge(ctx) {
 		if o.MistralVibe {
-			o.Upstream = &mistralVibeSSEPatchReader{
-				src: o.Upstream, patcher: &mistralVibeStreamPatcher{},
+			o.Upstream = &ssePayloadPatchReader{
+				src:   o.Upstream,
+				patch: (&mistralVibeStreamPatcher{}).Process,
 			}
 		}
 		return streamChatToResponses(o)
@@ -208,7 +210,12 @@ func sseStream(o sseStreamOpts) error {
 		translator.SeedStreamPromptEstimate(sessionKey, est)
 	}
 	finished := false
+	sawTerminal := false
+	var writeErr error
 	err := proxy.ScanStream(upstream, func(chunk []byte) {
+		if writeErr != nil {
+			return
+		}
 		translated, err := translator.TranslateOpenAIToClaudeStreamSession(sessionKey, chunk)
 		if err != nil {
 			log.Error("executor", "translate error", "error", err)
@@ -224,11 +231,30 @@ func sseStream(o sseStreamOpts) error {
 		if buf != nil {
 			_, _ = buf.Write(translated)
 		}
-		_, _ = hw.Write(translated)
+		if _, werr := hw.Write(translated); werr != nil {
+			if !sawTerminal {
+				writeErr = werr
+			}
+			return
+		}
 		if flusher != nil {
 			flusher.Flush()
 		}
+		if bytes.Contains(translated, []byte("event: message_stop\n")) {
+			sawTerminal = true
+		}
 	})
+	if writeErr != nil {
+		return fmt.Errorf("write to client: %w", writeErr)
+	}
+	// Once message_stop reached the client the answer is complete; a client
+	// hanging up before upstream EOF is not a failed turn.
+	if sawTerminal {
+		if usage := translator.GetStreamUsage(sessionKey); usage != nil {
+			translator.SetUsage(ctx, usage)
+		}
+		return nil
+	}
 	// A stream that ends without [DONE] still owes the client its terminal:
 	// the finish chunk may have deferred it waiting for a usage chunk that
 	// never came, or the upstream died mid-turn. Both close here, before the
@@ -296,10 +322,22 @@ func captureUsageFromSSEChunk(ctx context.Context, acc *translator.OpenAIUsage, 
 	return acc
 }
 
+// stalledWhileBuffering is the 502 wording for an event stream the watchdog
+// aborted while a non-streaming reply was being buffered from it. One
+// constant so the codex fold, the Responses passthrough and the generic JSON
+// buffer cannot drift into three different sentences.
+const stalledWhileBuffering = proxy.StalledWhileBuffering
+
 // jsonResponse writes the upstream JSON response with optional translation.
 func jsonResponse(ctx context.Context, w http.ResponseWriter, upstream io.Reader, translate bool, buf io.Writer) error {
 	body, err := io.ReadAll(io.LimitReader(upstream, constants.MaxUpstreamBodyBytes))
 	if err != nil {
+		// The watchdog aborted a stalled upstream mid-body (#2322): what is
+		// in hand is a fragment, so report 502 and let combo fallback rotate
+		// instead of surfacing an opaque transport error.
+		if errors.Is(err, proxy.ErrStreamStall) {
+			return proxy.UpstreamFailure(http.StatusBadGateway, stalledWhileBuffering)
+		}
 		return fmt.Errorf("read upstream response: %w", err)
 	}
 
@@ -321,11 +359,11 @@ func jsonResponse(ctx context.Context, w http.ResponseWriter, upstream io.Reader
 		body = folded
 	}
 
-	if armed, canFallback := proxy.ZeroContentProbe(ctx); armed && proxy.IsZeroContentResponse(body) {
+	if armed, canFallback := proxy.ZeroContentProbe(ctx); armed && proxy.IsFlakyResponse(body) {
 		if canFallback {
-			return &proxy.ZeroContentError{Body: body}
+			return proxy.FlakyResponseError(body)
 		}
-		// The last member of a combo serves its zero-content response normally (FR3).
+		// The last member of a combo serves its flaky response normally (FR3).
 	} else if err := proxy.EmptyUpstreamError(body); err != nil && !proxy.EmptyCompletionAllowed(ctx) {
 		return err
 	}

@@ -17,9 +17,15 @@ var errNoSuchApiKey = errors.New("no such api key")
 // Legacy plaintext path; hashed rows are resolved through
 // FindApiKeyByLookup plus an argon2id verification.
 func (r *Repo) ValidateApiKey(key string) (bool, error) {
+	return r.ValidateApiKeyContext(context.Background(), key)
+}
+
+// ValidateApiKeyContext is ValidateApiKey with a request-scoped context so an
+// abandoned request does not keep its auth lookup running.
+func (r *Repo) ValidateApiKeyContext(ctx context.Context, key string) (bool, error) {
 	var active int
-	err := r.db.QueryRow("SELECT isActive FROM apiKeys WHERE key = ? LIMIT 1", key).Scan(&active)
-	if err == sql.ErrNoRows {
+	err := r.db.QueryRowContext(ctx, "SELECT isActive FROM apiKeys WHERE key = ? LIMIT 1", key).Scan(&active)
+	if isNoRows(err) {
 		return false, nil
 	}
 	if err != nil {
@@ -34,7 +40,7 @@ const apiKeyColumns = `SELECT id, key, name, machineId, isActive, createdAt,
 	keyHash, lookupHash, keyDisplay,
 	expiresAt, lastUsedAt, usedCount, metadata, planId,
 	limitMicros, limitTokens, budgetPeriod, alertPct, hardCutoff,
-	rateLimitRPH, rateLimitRPD`
+	rateLimitRPH, rateLimitRPD, note`
 
 // apiKeyColumnsLegacy is the pre-F-2 read: everything above except the five
 // budget columns.
@@ -152,6 +158,7 @@ func apiKeyScan(k *models.APIKey, withAdditive bool) (dest []any, apply func()) 
 	var budgetPeriod string
 	var isActive any
 	var alertPct, hardCutoff int
+	var noteVal sql.NullString
 	dest = []any{&k.ID, &k.Key, &nameVal, &machineVal, &isActive, &k.CreatedAt,
 		&rateRPM, &rateTPM, &rateConc, &tokenQuota, &queueTimeout}
 	if withAdditive {
@@ -166,6 +173,8 @@ func apiKeyScan(k *models.APIKey, withAdditive bool) (dest []any, apply func()) 
 		// one has all of them. Appending them here keeps the destination count
 		// equal to apiKeyColumns' column count.
 		dest = append(dest, &rateRPH, &rateRPD)
+		// The note column is added by the same pass (issue #2318).
+		dest = append(dest, &noteVal)
 	}
 	apply = func() {
 		switch v := isActive.(type) {
@@ -192,6 +201,9 @@ func apiKeyScan(k *models.APIKey, withAdditive bool) (dest []any, apply func()) 
 			if rateRPD.Valid {
 				v := int(rateRPD.Int64)
 				k.RateLimitRPD = &v
+			}
+			if noteVal.Valid {
+				k.Note = &noteVal.String
 			}
 			k.LimitMicros = limitMicros
 			k.LimitTokens = limitTokens
@@ -265,26 +277,41 @@ func applyApiKeyNulls(k *models.APIKey, nameVal, machineVal sql.NullString,
 // Kept for legacy rows whose `key` column still holds the secret; hashed
 // rows have a blank `key` and are found via FindApiKeyByLookup.
 func (r *Repo) GetApiKeyByKey(key string) (*models.APIKey, error) {
-	return r.queryApiKey("FROM apiKeys WHERE key = ? LIMIT 1", key)
+	return r.GetApiKeyByKeyContext(context.Background(), key)
+}
+
+// GetApiKeyByKeyContext is the request-scoped form of GetApiKeyByKey.
+func (r *Repo) GetApiKeyByKeyContext(ctx context.Context, key string) (*models.APIKey, error) {
+	return r.queryApiKeyContext(ctx, "FROM apiKeys WHERE key = ? LIMIT 1", key)
 }
 
 // FindApiKeyByLookup retrieves an APIKey by its SHA-256 lookup hash (F-6).
 // This is the primary lookup path for hashed rows; it never compares
 // plaintext. It returns (nil, nil) when no row matches.
 func (r *Repo) FindApiKeyByLookup(lookupHash string) (*models.APIKey, error) {
+	return r.FindApiKeyByLookupContext(context.Background(), lookupHash)
+}
+
+// FindApiKeyByLookupContext is FindApiKeyByLookup with a request-scoped context.
+func (r *Repo) FindApiKeyByLookupContext(ctx context.Context, lookupHash string) (*models.APIKey, error) {
 	if lookupHash == "" {
 		return nil, nil
 	}
-	return r.queryApiKey("FROM apiKeys WHERE lookupHash = ? LIMIT 1", lookupHash)
+	return r.queryApiKeyContext(ctx, "FROM apiKeys WHERE lookupHash = ? LIMIT 1", lookupHash)
 }
 
 // queryApiKey runs a single-row apiKeys read and maps the scanned columns.
 func (r *Repo) queryApiKey(whereClause string, arg string) (*models.APIKey, error) {
+	return r.queryApiKeyContext(context.Background(), whereClause, arg)
+}
+
+// queryApiKeyContext runs a single-row apiKeys read on the caller's context.
+func (r *Repo) queryApiKeyContext(ctx context.Context, whereClause string, arg string) (*models.APIKey, error) {
 	var apiKey models.APIKey
 	withAdditive := r.additiveColumnsPresent()
 	dest, apply := apiKeyScan(&apiKey, withAdditive)
-	err := r.db.QueryRowContext(context.Background(), r.apiKeyColumnsFor()+" "+whereClause, arg).Scan(dest...)
-	if err == sql.ErrNoRows {
+	err := r.db.QueryRowContext(ctx, r.apiKeyColumnsFor()+" "+whereClause, arg).Scan(dest...)
+	if isNoRows(err) {
 		return nil, nil
 	}
 	if err != nil {

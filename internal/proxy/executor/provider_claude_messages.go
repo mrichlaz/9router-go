@@ -119,6 +119,10 @@ func ensureMessagesFor(body []byte, provider, model string) []byte {
 	SanitizeClaudeThinking(reqMap)
 	applyClaudeThinkingOffAndToolChoice(reqMap, provider, model)
 	enforceClaudeThinkingSampling(reqMap)
+	// top_k is deprecated on current Claude models and never sent by Claude
+	// Code; Anthropic answers HTTP 400 when a client forwards it (upstream
+	// sanitizeClaudeRequestParams, decolua/9router 85e9243f).
+	delete(reqMap, "top_k")
 	delete(reqMap, "stream_options")
 	delete(reqMap, "store")
 	delete(reqMap, "reasoning_effort")
@@ -126,7 +130,8 @@ func ensureMessagesFor(body []byte, provider, model string) []byte {
 
 	// MiniMax exposes a Claude-compatible endpoint but rejects Anthropic's extended
 	// output_config parameter with a generic 400 "invalid params" (upstream #820).
-	if provider == "minimax" || provider == "minimax-cn" {
+	// M4 accepts output_config.effort, so it keeps the knob (upstream 7bf4dac6).
+	if (provider == "minimax" || provider == "minimax-cn") && model != "MiniMax-M4" {
 		delete(reqMap, "output_config")
 	}
 	// 6. Carry an OpenAI response_format onto the Claude request. It is an

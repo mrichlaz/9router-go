@@ -217,6 +217,16 @@ POST /api/usage/{connectionId}/glm-reset-cards
 GET /api/analytics/compression                      Token-saver analytics
 ```
 
+`GET /api/usage/{connectionId}` answers from the header-quota cache first when
+the upstream reported its quota on a forwarded response (issue #2137): the
+response carries `"source": "response-headers"` and a `daily` quota row built
+from `x-quota-*`-style headers. Providers opt in through their registry preset
+(`megaseek` ships one) or a per-connection
+`providerSpecificData.quotaHeaders` override, e.g.
+`{"quotaHeaders": {"limit": "x-quota-limit", "used": "x-quota-used", "reset": "x-quota-reset"}}`.
+When no fresh reading exists, the route falls back to the live per-provider
+usage fetchers exactly as before.
+
 ### Cache
 
 ```text
@@ -377,10 +387,10 @@ Point a host at that URL. Most clients configure servers in an `mcpServers` bloc
 }
 ```
 
-This is the inbound direction. Outbound, a turn on the Antigravity (`agy`) lane
-opens its own MCP server on an ephemeral loopback port so the CLI can discover
-the client's tools for that turn; it is internal to the session and closed when
-the turn ends.
+This is the inbound direction. Outbound, a turn on a CLI-backed ACP lane —
+Antigravity (`agy-acp`) or OpenCode (`opencode-acp`) — opens its own MCP
+server on an ephemeral loopback port so the CLI can discover the client's tools
+for that turn; it is internal to the session and closed when the turn ends.
 
 ## Finding an endpoint
 

@@ -207,7 +207,12 @@ func (h *ChatHandler) handleAccountFallback(
 	settings := h.settingsForRequest(ctx)
 	if settings != nil {
 		strat = connRotationStrategy(settings, provider)
-		affinityEligible = isAffinityEligibleStrategy(strat.RotateStrategy)
+		// Conversation-bound providers (free-pi) pin regardless of rotation
+		// strategy: a conversation opened on one account is refused by every
+		// other, and session rotation cannot fix an account binding.
+		affinityEligible = isAffinityEligibleStrategy(strat.RotateStrategy) || providers.BindsConversations(provider)
+	} else {
+		affinityEligible = providers.BindsConversations(provider)
 	}
 	// The rotation below stamps whichever row it reaches (selectByRecency) and
 	// persists that stamp, so an account parked until its Codex quota resets
@@ -301,10 +306,11 @@ func (h *ChatHandler) handleAccountFallback(
 			continue
 		}
 		apiKey := extractAPIKey(connData)
-		// agy-acp is credential-resolved by the executor from either a
-		// referenced antigravity connection or copied tokens, so a blank
+		// The ACP providers are credential-resolved by the executor (agy-acp
+		// from a referenced antigravity connection or copied tokens,
+		// opencode-acp from the CLI's own signed-in session), so a blank
 		// apiKey on the connection is valid.
-		acpOptional := provider == "agy-acp" && connData != nil
+		acpOptional := isACPProvider(provider) && connData != nil
 		if apiKey == "" && !customJSONKeyOptional(connData) && !acpOptional {
 			providerCfg, pErr := h.getProviderConfigCtx(ctx, provider, connData)
 			if pErr == nil && providerCfg.DefaultAPIKey != "" {
@@ -364,7 +370,11 @@ func (h *ChatHandler) handleAccountFallback(
 		if forwardErr == nil {
 			RecordAttemptFromContext(ctx, connObj.ID, connObjName(connObj), provider, model, 200, nil, time.Since(attemptStart).Milliseconds())
 			if sessionID := handlerutil.GetSessionID(ctx); sessionID != "" && affinityEligible {
-				h.getSessionAffinity().Bind(provider, model, sessionID, connObj.ID)
+				if providers.BindsConversations(provider) {
+					h.getSessionAffinity().BindPinned(provider, model, sessionID, connObj.ID)
+				} else {
+					h.getSessionAffinity().Bind(provider, model, sessionID, connObj.ID)
+				}
 			}
 			return nil
 		}
@@ -454,6 +464,23 @@ func (h *ChatHandler) handleAccountFallback(
 				excludeIDs = append(excludeIDs, connObj.ID)
 				continue
 			}
+			// A conversation another account opened is refused by the
+			// CONVERSATION, not by the credential: this account still serves
+			// every other conversation, so the 403 must not park it.
+			if isConversationOwnedRefusal(ue) {
+				log.Warn("fallback", "conversation owned by another account, not locking the account",
+					"conn", connObj.ID, "provider", provider, "model", model)
+				excludeIDs = append(excludeIDs, connObj.ID)
+				continue
+			}
+			// A per-model breaker refusal applies to every account of this
+			// (provider, model) pair: stop rotating immediately instead of
+			// hitting the same open breaker on every sibling connection.
+			if isModelBreakerRefusal(ue) {
+				log.Warn("fallback", "model breaker open, stopping account rotation",
+					"conn", connObj.ID, "provider", provider, "model", model)
+				break
+			}
 			// A local queue refusal is not an upstream verdict: the account never
 			// saw the request, so cooling it would park a healthy connection
 			// because our own admission queue was busy.
@@ -465,12 +492,36 @@ func (h *ChatHandler) handleAccountFallback(
 			}
 			// Extract error text from upstream body for classification
 			errorText := extractErrorText(ue.Body)
+			// A Claude failure is classified against the unified rate-limit
+			// windows before the generic rules: a transport reset or a
+			// model-level 429 belongs to this request, so the connection is
+			// excluded for the rest of the pass and no lock or cooldown is
+			// written (upstream classifyClaudeError, decolua/9router 85e9243f).
+			if provider == "claude" {
+				if claudeErr := classifyClaudeError(ue.StatusCode, errorText, ue.Header); claudeErr != nil {
+					if claudeErr.RequestScoped {
+						log.Warn("fallback", "request-scoped claude failure, not locking the account",
+							"conn", connObj.ID, "provider", provider, "model", model,
+							"status", ue.StatusCode, "scope", claudeErr.ErrorScope)
+						excludeIDs = append(excludeIDs, connObj.ID)
+						continue
+					}
+				}
+			}
 			// Get current backoff level from this connection
 			currentBackoffLevel := h.Repo.GetConnectionBackoffLevel(ctx, connObj.ID)
 			// Classify error to get dynamic cooldown; provider-scoped rules
 			// key off the canonical provider the request routed to.
 			classification := providers.ClassifyErrorForProvider(ue.StatusCode, errorText, currentBackoffLevel, provider, ue.Body)
 			cooldownSec := retryableCooldownSec(ue.StatusCode, time.Duration(classification.CooldownMs)*time.Millisecond, ue, provider)
+			// Anthropic's unified 5h/7d windows carry an exact reset: the
+			// generic 30-minute cap would park a healthy account long past
+			// the window it lost.
+			if provider == "claude" && (ue.StatusCode == http.StatusTooManyRequests || ue.StatusCode == http.StatusBadGateway) {
+				if claudeErr := classifyClaudeError(ue.StatusCode, errorText, ue.Header); claudeErr != nil && claudeErr.CooldownMs > 0 {
+					cooldownSec = ceilSeconds(time.Duration(claudeErr.CooldownMs) * time.Millisecond)
+				}
+			}
 			errMsg := errorText
 			if errMsg == "" {
 				errMsg = fmt.Sprintf("%d upstream error", ue.StatusCode)

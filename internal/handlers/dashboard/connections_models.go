@@ -100,9 +100,11 @@ func (h *DashboardHandler) writeConnectionModels(w http.ResponseWriter, r *http.
 		}
 		reqPayload, _ := json.Marshal(map[string]any{"project": projectID})
 		headers := map[string]string{
-			"Content-Type":  "application/json",
-			"Authorization": "Bearer " + token,
-			"User-Agent":    providers.AntigravityCLIUserAgent,
+			"Content-Type":     "application/json",
+			"Authorization":    "Bearer " + token,
+			"User-Agent":       providers.AntigravityCLIUserAgent,
+			"X-Client-Name":    "antigravity",
+			"X-Client-Version": providers.AntigravityCLIVersion,
 		}
 		status, body, err := validateProbeDo(r.Context(), http.MethodPost, "https://daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels", headers, reqPayload)
 		if err != nil {
@@ -327,16 +329,14 @@ func (h *DashboardHandler) writeConnectionModels(w http.ResponseWriter, r *http.
 		})
 		return
 	}
-	// CodeBuddy (both variants) and WorkBuddy expose no /models route at all —
-	// probed live, every candidate path answers 404 — so the generic branch
-	// reported "does not support models listing" and the dashboard's fetch
-	// button was dead. The catalogue lives in the Go registry
+	// CodeBuddy (both variants) exposes no /models route at all — probed live,
+	// every candidate path answers 404 — so the generic branch reported "does
+	// not support models listing" and the dashboard's fetch button was dead.
+	// WorkBuddy, the Tencent sibling product, exposes no /models route either:
+	// its own catalogue is served live from /v3/config by the branch below.
+	// The catalogue CodeBuddy serves lives in the Go registry
 	// (providers.ProviderModels), which is the same list the chat router serves,
 	// so Import offers exactly what a request can reach.
-	//
-	// WorkBuddy is a separate service with its own smaller catalogue and must not
-	// inherit the CodeBuddy list: ids CodeBuddy still serves are rejected by
-	// WorkBuddy, and importing them seeds models that fail on first use.
 	if isCodebuddyFamily(conn.Provider) {
 		ids := codebuddyCatalogModels(conn.Provider)
 		items := make([]map[string]any, 0, len(ids))
@@ -348,6 +348,29 @@ func (h *DashboardHandler) writeConnectionModels(w http.ResponseWriter, r *http.
 			"connectionId": conn.ID,
 			"models":       withModelCapabilities(conn.Provider, items),
 			"warning":      "CodeBuddy exposes no /models endpoint — using the built-in catalogue.",
+		})
+		return
+	}
+	// WorkBuddy publishes no /models route either, but its authenticated
+	// /v3/config carries the account's own catalogue, so Import offers the
+	// live roster rather than a static list (upstream decolua/9router
+	// 91c02d64). A separate service from CodeBuddy: the CodeBuddy list is
+	// never offered here, because ids CodeBuddy still serves are rejected by
+	// WorkBuddy.
+	if conn.Provider == "workbuddy" {
+		items, ferr := fetchWorkbuddyModels(r.Context(), conn.Data)
+		if ferr != nil {
+			handlerutil.WriteJSONError(w, http.StatusBadGateway, "failed to fetch WorkBuddy models: "+ferr.Error())
+			return
+		}
+		rows := make([]map[string]any, 0, len(items))
+		for _, item := range items {
+			rows = append(rows, map[string]any{"id": item.ID, "name": item.Name})
+		}
+		handlerutil.WriteJSON(w, http.StatusOK, map[string]any{
+			"provider":     conn.Provider,
+			"connectionId": conn.ID,
+			"models":       withModelCapabilities(conn.Provider, rows),
 		})
 		return
 	}
@@ -405,6 +428,32 @@ func (h *DashboardHandler) writeConnectionModels(w http.ResponseWriter, r *http.
 			"connectionId": conn.ID,
 			"models":       withModelCapabilities(conn.Provider, zedModels),
 		})
+		return
+	}
+
+	// MiniMax's catalogue is resolved live from both authenticated feeds
+	// (OpenAI + Anthropic shapes) and merged over the static registry
+	// (upstream bf0ad380a). Both feeds failing falls back to the static list
+	// with a warning, so the picker never goes blank on a dead endpoint.
+	if conn.Provider == "minimax" {
+		token := connData.APIKey
+		if token == "" {
+			token = connData.AccessToken
+		}
+		if token == "" {
+			handlerutil.WriteJSONError(w, http.StatusUnauthorized, "no API key configured")
+			return
+		}
+		items, warning := fetchMiniMaxDashboardModels(r.Context(), token)
+		payload := map[string]any{
+			"provider":     conn.Provider,
+			"connectionId": conn.ID,
+			"models":       withModelCapabilities(conn.Provider, items),
+		}
+		if warning != "" {
+			payload["warning"] = warning
+		}
+		handlerutil.WriteJSON(w, http.StatusOK, payload)
 		return
 	}
 
@@ -721,4 +770,141 @@ func mergeClineFreeTier(catalogue, free []any) []any {
 		}
 	}
 	return catalogue
+}
+
+// MiniMax live-discovery endpoints (upstream open-sse/services/minimaxModels.js).
+// Variables so tests can assert the probe URLs without network access.
+var (
+	minimaxDashboardOpenAIURL    = "https://api.minimax.io/v1/models"
+	minimaxDashboardAnthropicURL = "https://api.minimax.io/anthropic/v1/models"
+)
+
+// fetchMiniMaxDashboardModels resolves MiniMax's catalogue for the dashboard
+// picker: both authenticated feeds are probed in parallel, merged by id
+// (a feed's display_name wins), and layered over the static registry so
+// non-chat entries (TTS/image) survive. Both feeds failing yields the static
+// list plus a warning — the same fallback upstream serves.
+func fetchMiniMaxDashboardModels(ctx context.Context, token string) ([]any, string) {
+	type feedResult struct {
+		feed  string
+		items []map[string]any
+	}
+	ch := make(chan feedResult, 2)
+	go func() {
+		ch <- feedResult{"openai", fetchMiniMaxFeedItems(ctx, minimaxDashboardOpenAIURL, map[string]string{
+			"Authorization": "Bearer " + token,
+		})}
+	}()
+	go func() {
+		ch <- feedResult{"anthropic", fetchMiniMaxFeedItems(ctx, minimaxDashboardAnthropicURL, map[string]string{
+			"x-api-key":         token,
+			"anthropic-version": "2023-06-01",
+		})}
+	}()
+	var openai, anthropic []map[string]any
+	for range 2 {
+		res := <-ch
+		if res.feed == "openai" {
+			openai = res.items
+		} else {
+			anthropic = res.items
+		}
+	}
+
+	static := make([]any, 0, 16)
+	present := make(map[string]bool)
+	for _, id := range providers.GetProviderModels("minimax") {
+		static = append(static, map[string]any{"id": id, "name": id})
+		present[id] = true
+	}
+	if openai == nil && anthropic == nil {
+		return static, "MiniMax returned no live models; falling back to static catalog."
+	}
+
+	byID := make(map[string]map[string]any)
+	for _, item := range append(append([]map[string]any{}, openai...), anthropic...) {
+		id, _ := item["id"].(string)
+		if id == "" {
+			continue
+		}
+		if existing, ok := byID[id]; ok {
+			if name, _ := item["name"].(string); name != "" && name != id {
+				existing["name"] = name
+			}
+			continue
+		}
+		byID[id] = item
+	}
+	// A live entry for a statically known id replaces the static placeholder,
+	// so the feed's display_name and stated limits survive; ids only the
+	// static catalogue knows (TTS/image) stay untouched.
+	for i, item := range static {
+		id := item.(map[string]any)["id"].(string)
+		if live, ok := byID[id]; ok {
+			static[i] = live
+			delete(byID, id)
+		}
+	}
+	out := make([]any, 0, len(static)+len(byID))
+	out = append(out, static...)
+	seen := make(map[string]bool)
+	for _, item := range static {
+		seen[item.(map[string]any)["id"].(string)] = true
+	}
+	for _, item := range append(append([]map[string]any{}, openai...), anthropic...) {
+		id, _ := item["id"].(string)
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		out = append(out, byID[id])
+	}
+	return out, ""
+}
+
+// fetchMiniMaxFeedItems reads one MiniMax feed into id/name maps. Any failure
+// — transport, non-200, malformed body — yields nil so the other feed (or the
+// static fallback) decides.
+func fetchMiniMaxFeedItems(ctx context.Context, url string, headers map[string]string) []map[string]any {
+	status, body, err := validateProbeDo(ctx, http.MethodGet, url, headers, nil)
+	if err != nil || status != http.StatusOK {
+		return nil
+	}
+	var payload struct {
+		Data []struct {
+			ID          string `json:"id"`
+			DisplayName string `json:"display_name"`
+			Name        string `json:"name"`
+			ContextLen  int    `json:"context_length"`
+			MaxOutput   int    `json:"max_output_tokens"`
+		} `json:"data"`
+	}
+	if json.Unmarshal(body, &payload) != nil {
+		return nil
+	}
+	out := make([]map[string]any, 0, len(payload.Data))
+	for _, m := range payload.Data {
+		if strings.TrimSpace(m.ID) == "" {
+			continue
+		}
+		name := m.DisplayName
+		if name == "" {
+			name = m.Name
+		}
+		if name == "" {
+			name = m.ID
+		}
+		item := map[string]any{"id": m.ID, "name": name}
+		if m.ContextLen > 0 {
+			item["contextLength"] = m.ContextLen
+		}
+		if m.MaxOutput > 0 {
+			item["maxOutputTokens"] = m.MaxOutput
+		}
+		out = append(out, item)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }

@@ -94,25 +94,45 @@ func (h *ChatHandler) HandleModelsInfo(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	caps := providers.GetCapabilitiesDetailForModel(modelInfo.Provider, modelID)
+
 	ctxLen, maxOut := h.declaredTokenLimitsFor(modelInfo.Provider, modelID)
+	// Same catalog-by-prefix rule the list uses, before the substring table
+	// can claim the gap, so /v1/models/info cannot disagree with GET /v1/models
+	// about a custom gateway's limits.
+	ctxLen, maxOut = fillCatalogLimitsByPrefix(ctxLen, maxOut, modelID)
 	if ctxLen == 0 || maxOut == 0 {
 		// Same chain `capabilities` is built from in /v1/models, so the two
 		// endpoints agree (per-model caps → catalog → substring table).
-		caps := providers.GetCapabilitiesDetailForModel(modelInfo.Provider, modelID)
 		if ctxLen == 0 {
 			ctxLen = caps.ContextWindow
 		}
 		if maxOut == 0 {
 			maxOut = caps.MaxOutput
 		}
+		// Same catalog-by-prefix rule the list uses, before the substring table
+		// can claim the gap, so /v1/models/info cannot disagree with GET
+		// /v1/models about a custom gateway's limits.
 		ctxLen, maxOut = fillTokenLimitGaps(ctxLen, maxOut, modelID)
+	}
+
+	// Advertising /v1/chat/completions for an image model sent discovery
+	// clients to the wrong lane (#2291): derive the endpoint from the same
+	// kind the image listing uses, falling back through the caps table and
+	// the id heuristic the LLM list applies.
+	endpoint := "/v1/chat/completions"
+	switch {
+	case providers.GetProviderModelKind(modelInfo.Provider, modelInfo.Model) == "image" || caps.ImageOutput:
+		endpoint = "/v1/images/generations"
+	case !isLLMModelID(modelInfo.Model):
+		endpoint = kindEndpoint("image")
 	}
 
 	info := map[string]any{
 		"id":                    modelID,
 		"object":                "model",
 		"owned_by":              modelInfo.Provider,
-		"endpoint":              "/v1/chat/completions",
+		"endpoint":              endpoint,
 		"context_length":        ctxLen,
 		"context_window":        ctxLen,
 		"max_completion_tokens": maxOut,
@@ -177,7 +197,11 @@ func (h *ChatHandler) HandleModelsByKind(w http.ResponseWriter, r *http.Request)
 			var match bool
 			switch kind {
 			case "image":
-				match = cfg.ImageURL != ""
+				// Codex image models ride the Responses API, so the provider
+				// declares no ImageURL; a catalog image entry alone must
+				// admit it here (#2291). A bare ImageURL-only provider keeps
+				// its DefaultImageModel fallback below.
+				match = cfg.ImageURL != "" || len(providers.ImageModelsForProvider(id)) > 0
 			case "tts":
 				match = cfg.TTSURL != ""
 			case "stt":

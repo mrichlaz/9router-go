@@ -131,6 +131,9 @@ func (t *comboLastTried) lastSendableComboIndex(excludeIDs []string) int {
 // on every exclusion change, and re-querying a provider's rows each time would
 // put the database back in the hot loop this tracker exists to keep it out of.
 func (h *ChatHandler) comboEntrySendable(ctx context.Context, modelInfo *ModelInfo, excludeIDs []string, cache map[string][]*models.ProviderConnection) bool {
+	if !handlerutil.IsProbeContext(ctx) && !modelBreakerAllowed(modelInfo.Provider, modelInfo.Model) {
+		return false
+	}
 	if cfg, ok := providers.KnownProviders[modelInfo.Provider]; ok && (cfg.NoAuth || cfg.DefaultAPIKey != "") {
 		return true
 	}
@@ -338,6 +341,24 @@ func (h *ChatHandler) comboLockRetryable(ctx context.Context, excludeIDs *[]stri
 			"provider", provider, "model", model, "conn", connID, "status", ue.StatusCode)
 		return
 	}
+	// A conversation another account opened is refused by the CONVERSATION, not
+	// by the credential: this account still serves every other conversation.
+	// The refusal arrives as a 403, so the generic rule below parked a healthy
+	// account for two minutes, once per refused turn.
+	if isConversationOwnedRefusal(ue) {
+		*excludeIDs = append(*excludeIDs, connID)
+		log.Warn("combo", "conversation owned by another account, not locking the account",
+			"provider", provider, "model", model, "conn", connID, "status", ue.StatusCode)
+		return
+	}
+	// Per-model breaker refusal is scoped to (provider, model), not the
+	// credential: leave excludeIDs and account cooldown untouched so sibling
+	// models on the same provider keep using this healthy connection.
+	if isModelBreakerRefusal(ue) {
+		log.Warn("combo", "model breaker open, keeping account for sibling models",
+			"provider", provider, "model", model, "conn", connID)
+		return
+	}
 	// Our own queue was full: exclude the connection for this pass and try the
 	// next entry, but leave its cooldown and backoff alone.
 	if isLocalQueueRefusal(ue) {
@@ -352,15 +373,38 @@ func (h *ChatHandler) comboLockRetryable(ctx context.Context, excludeIDs *[]stri
 	if h.comboSkipClassifiedEmptyContent(ctx, excludeIDs, connID, provider, model, ue) {
 		return
 	}
+	// A request-scoped Claude failure (transport reset, model-level 429,
+	// entitlement refusal) belongs to this request: rotating accounts or
+	// cooling the credential would evict a healthy connection. A shared-quota
+	// rejection keeps the exact unified reset, uncapped by the generic
+	// 30-minute clamp (upstream classifyClaudeError, decolua/9router 85e9243f).
+	var claudeResetMs int
+	if provider == "claude" {
+		if claudeErr := classifyClaudeError(ue.StatusCode, extractErrorText(ue.Body), ue.Header); claudeErr != nil {
+			if claudeErr.RequestScoped {
+				*excludeIDs = append(*excludeIDs, connID)
+				log.Warn("combo", "request-scoped claude failure, not locking the account",
+					"provider", provider, "model", model, "conn", connID,
+					"status", ue.StatusCode, "scope", claudeErr.ErrorScope)
+				return
+			}
+			if claudeErr.CooldownMs > 0 {
+				claudeResetMs = claudeErr.CooldownMs
+			}
+		}
+	}
 	currentLevel := h.Repo.GetConnectionBackoffLevel(ctx, connID)
 	cls := providers.ClassifyErrorForProvider(ue.StatusCode, extractErrorText(ue.Body), currentLevel, provider, ue.Body)
 	// Upstream parity (checkFallbackError): request-scoped 4xx (400/404/405/
-	// 409/422/...) must not lock the account — the bug is in the request,
-	// not the credential. Only lock when ShouldFallback is set.
+	// 409/422/...) must not lock the account — the bug is in the request, not
+	// the credential. Only lock when ShouldFallback is set.
 	if !cls.ShouldFallback || cls.CooldownMs <= 0 {
 		return
 	}
 	cooldownSec := retryableCooldownSec(ue.StatusCode, time.Duration(cls.CooldownMs)*time.Millisecond, ue, provider)
+	if claudeResetMs > 0 {
+		cooldownSec = ceilSeconds(time.Duration(claudeResetMs) * time.Millisecond)
+	}
 	lockKey := canonicalLockModel(provider, model)
 	// ignoreRateLimit skips the per-model locks too: on a custom endpoint a
 	// model-scoped 429 is the same upstream window as an account one, and a

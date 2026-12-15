@@ -66,6 +66,11 @@ func IsFreeModel(model string) bool {
 	return false
 }
 
+// CatalogPricingLookup is installed by internal/providers to expose the
+// models.dev-synced list prices without an import cycle (providers already
+// imports this package). It is nil in unit tests that do not boot providers.
+var CatalogPricingLookup func(provider, model string) (ModelPricing, bool)
+
 // GetPricingForModel resolves the rates for a model, mirroring upstream's
 // four-step chain (open-sse/providers/pricing.js getPricingForModel):
 //
@@ -80,8 +85,20 @@ func GetPricingForModel(provider, model string) (ModelPricing, bool) {
 	if model == "" {
 		return ModelPricing{}, false
 	}
+	// The operator's price layer wins over every other source, the synced
+	// catalog included (OmniRoute catalogUserPricing.ts: source `user`
+	// beats models.dev / LiteLLM / defaults, and GET /v1/models reports it).
+	if p, ok := LookupUserPricing(provider, model); ok {
+		return p, true
+	}
 	if byModel, ok := providerPricing[strings.ToLower(provider)]; ok {
 		if p, ok := byModel[model]; ok {
+			return p, true
+		}
+	}
+
+	if CatalogPricingLookup != nil {
+		if p, ok := CatalogPricingLookup(provider, model); ok {
 			return p, true
 		}
 	}

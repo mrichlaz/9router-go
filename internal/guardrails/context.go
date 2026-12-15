@@ -21,6 +21,9 @@ type Policy struct {
 	Engine *Engine
 	Audit  Audit
 	Target Target
+	// MaskAllow lists the values the inbound tap masked for this request, so
+	// the response tap restores them instead of masking them again (#2189).
+	MaskAllow map[string]struct{}
 }
 
 // disabledCtxKey carries the global kill-switch.
@@ -93,8 +96,13 @@ func ApplyBuffered(ctx context.Context, body []byte) ([]byte, error) {
 	if p == nil || !p.Engine.Enabled() || len(body) == 0 {
 		return body, nil
 	}
-	filtered, decision := ScanResponseBody(p.Engine, body)
-	if !decision.WasMutated() && !decision.Blocked() {
+	filtered, decision := ScanResponseBody(p.Engine, body, p.MaskAllow)
+	// A decision that found anything is reported, not only one that rewrote
+	// or refused: log_only and warn exist to record what they saw, so
+	// skipping the sink for them is the one outcome those actions cannot
+	// have. An engine that found nothing returns allow with no findings, so
+	// the guard is the same "did anything happen" test the audit needs.
+	if len(decision.Findings) == 0 {
 		return filtered, nil
 	}
 	p.AuditDecision(decision)
@@ -119,5 +127,9 @@ func ApplyOutbound(ctx context.Context, w http.ResponseWriter, format StreamForm
 	if p == nil || !p.Engine.Enabled() {
 		return nil
 	}
-	return NewOutboundFor(w, p.Engine, p.Audit, format)
+	// The tap reports the decisions it takes, so it reports them for the
+	// target the policy was resolved for. Outbound's own Target is empty —
+	// it knows the wire format, not the key or the model — and an audit row
+	// written with it cannot say which request the finding belonged to.
+	return NewOutboundFor(w, p.Engine, func(d Decision, _ Target) { p.AuditDecision(&d) }, format, p.MaskAllow)
 }

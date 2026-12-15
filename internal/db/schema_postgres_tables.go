@@ -156,6 +156,15 @@ var postgresTables = []pgTableDef{
 			"CREATE INDEX IF NOT EXISTS idx_uh_conn ON usageHistory(connectionId)",
 			"CREATE INDEX IF NOT EXISTS idx_uh_ts_prov ON usageHistory(timestamp DESC, provider)",
 			"CREATE INDEX IF NOT EXISTS idx_uh_ts_model ON usageHistory(timestamp DESC, model)",
+			// Composite parity with the SQLite ledger indexes: the per-key
+			// quota disjunction, the per-provider node quota, and the
+			// analytics window pages all read this ledger, and the bare
+			// equality indexes PG had behind them could not serve those
+			// columns. The superseded drops below remove the narrow pair.
+			"CREATE INDEX IF NOT EXISTS idx_uh_apikey_tok ON usageHistory(apiKey, id, promptTokens, completionTokens)",
+			"CREATE INDEX IF NOT EXISTS idx_uh_clientkey_tok ON usageHistory(clientKey, id, promptTokens, completionTokens)",
+			"CREATE INDEX IF NOT EXISTS idx_uh_prov_tok ON usageHistory(provider, id, promptTokens, completionTokens)",
+			"CREATE INDEX IF NOT EXISTS idx_uh_analytics ON usageHistory(timestamp, provider, model, status, promptTokens, completionTokens, cost)",
 			// The per-key lifetime token quota sums prompt+completion tokens
 			// WHERE apiKey = ? on every request for a quota-bearing key, and
 			// this ledger is never pruned (see usage_retention.go: it is the
@@ -208,6 +217,7 @@ var postgresTables = []pgTableDef{
 			{"actualCacheWriteTokens", "INTEGER DEFAULT 0"},
 			{"estimatedUsdSaved", "DOUBLE PRECISION DEFAULT 0"},
 			{"skipReason", "TEXT"},
+			{"rtkCategoryCounts", "TEXT DEFAULT ''"},
 		},
 		indexes: []string{
 			"CREATE INDEX IF NOT EXISTS idx_ca_ts ON compressionAnalytics(timestamp DESC)",
@@ -350,6 +360,11 @@ var postgresTables = []pgTableDef{
 			{"created_at", "TEXT NOT NULL"},
 			{"updated_at", "TEXT NOT NULL"},
 		},
+		indexes: []string{
+			// ListPlans and the plan defaults read by tenant, not by the
+			// primary key, so the SQLite tenant index is required here too.
+			"CREATE INDEX IF NOT EXISTS idx_plans_tenant ON plans(tenant_id)",
+		},
 	},
 	{
 		name: "audit_log",
@@ -381,6 +396,11 @@ var postgresTables = []pgTableDef{
 		indexes: []string{
 			"CREATE INDEX IF NOT EXISTS idx_audit_log_ts ON audit_log(created_at DESC)",
 			"CREATE INDEX IF NOT EXISTS idx_audit_log_tenant ON audit_log(tenant_id)",
+			// Tenant+action history slice and chain verification order. SQLite
+			// already carries both; without them these audit reads scan the
+			// never-pruned tamper-evident ledger.
+			"CREATE INDEX IF NOT EXISTS idx_audit_tenant_action_time ON audit_log(tenant_id, action, created_at)",
+			"CREATE INDEX IF NOT EXISTS idx_audit_chain_seq ON audit_log(chain_id, chain_seq)",
 		},
 	},
 	{

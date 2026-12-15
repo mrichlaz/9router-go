@@ -47,6 +47,19 @@ func (h *ChatHandler) handleStreamResponse(ctx context.Context, w http.ResponseW
 	// reaches the client byte for byte.
 	_, replayed, peekErr := internalproxy.PeekFirstStreamEvent(ctx, upstream, 0)
 	if peekErr != nil {
+		// opt84: the peek's deadline passing with nothing from upstream is
+		// a stalled account, not a dead request. A client hangup
+		// (context.Canceled) still ends the turn and the gateway's own
+		// request deadline still answers 504 without rotating — the
+		// account was never exercised. Any other deadline means this
+		// account produced zero content and zero bytes inside the bound,
+		// so report the same retryable no-completion failure an empty
+		// stream gets and let the account/model loop fail over instead
+		// of surfacing a terminal context error. Nothing was written to
+		// the client: the peek runs before the header write.
+		if errors.Is(peekErr, context.DeadlineExceeded) && !isRequestDeadline(ctx) {
+			return internalproxy.UpstreamFailure(http.StatusBadGateway, internalproxy.NoCompletionInStream)
+		}
 		return peekErr
 	}
 	upstream = replayed
@@ -316,6 +329,12 @@ func sseToClaudeJSON(raw []byte) ([]byte, bool) {
 func (h *ChatHandler) handleJSONResponse(ctx context.Context, w http.ResponseWriter, upstream io.Reader, translate bool, metrics *streamMetrics) error {
 	body, err := io.ReadAll(io.LimitReader(upstream, constants.MaxUpstreamBodyBytes))
 	if err != nil {
+		// The watchdog aborted a stalled upstream mid-body (#2322): what is
+		// in hand is a fragment, so report 502 and let combo fallback rotate
+		// instead of surfacing an opaque transport error.
+		if errors.Is(err, internalproxy.ErrStreamStall) {
+			return internalproxy.UpstreamFailure(http.StatusBadGateway, internalproxy.StalledWhileBuffering)
+		}
 		return fmt.Errorf("read upstream response body: %w", err)
 	}
 
@@ -338,11 +357,12 @@ func (h *ChatHandler) handleJSONResponse(ctx context.Context, w http.ResponseWri
 		body = leadingJSON
 	}
 
-	if armed, canFallback := internalproxy.ZeroContentProbe(ctx); armed && internalproxy.IsZeroContentResponse(body) {
+	if armed, canFallback := internalproxy.ZeroContentProbe(ctx); armed && internalproxy.IsFlakyResponse(body) {
 		if canFallback {
-			return &internalproxy.ZeroContentError{Body: body}
+			return internalproxy.FlakyResponseError(body)
 		}
-		// The last member of a combo serves its zero-content response normally (FR3).
+		// The last member of a combo serves its flaky response normally
+		// (FR3): the anti-flaky guard fails open rather than erroring.
 	} else if err := internalproxy.EmptyUpstreamError(body); err != nil && !internalproxy.EmptyCompletionAllowed(ctx) {
 		return err
 	}

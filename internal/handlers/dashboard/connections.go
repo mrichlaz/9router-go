@@ -1,12 +1,15 @@
 package dashboard
 
 import (
+	json "encoding/json/v2"
 	"net/http"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
+	"9router/proxy/internal/db"
 	"9router/proxy/internal/handlerutil"
 	"9router/proxy/internal/models"
 	"9router/proxy/internal/providers"
@@ -76,17 +79,37 @@ func (h *DashboardHandler) HandleGetProvidersClient(w http.ResponseWriter, r *ht
 		}
 	}
 	accountFiltered := make([]*models.ProviderConnection, 0, len(providerFiltered))
+	now := time.Now().UTC()
 	for _, c := range providerFiltered {
 		// "active" means the account can serve a request, not that the toggle
 		// is on. A credit-exhausted or cooldown-locked connection with
 		// isActive=1 is not active, so filtering reads the same effective
 		// status derivation as sanitizeProviderConnection.
-		_, active := providers.ConnectionStatus(c.IsActive, c.Data)
-		if accountStatus == "active" && !active {
-			continue
-		}
-		if accountStatus == "inactive" && active {
-			continue
+		status, active := providers.ConnectionStatus(c.IsActive, c.Data)
+		switch accountStatus {
+		case "active":
+			if !active {
+				continue
+			}
+		case "inactive":
+			if active {
+				continue
+			}
+		case "error":
+			// A hard failure — rejected credential, spent balance — which is
+			// exactly the bucket StatusVariant paints red. A live throttle is
+			// amber there and belongs to the cooldown filter instead, so the
+			// two filters are separate operator queues.
+			if providers.StatusVariant(c.IsActive, status) != "error" {
+				continue
+			}
+		case "cooldown":
+			// The rotation layer's own question, asked once per row: the
+			// account-scoped parks the connection selector waits out. A
+			// modelLock_* parks one model, not the account, and is not one.
+			if until, ok := db.ConnectionBlockedUntil(c.Data); !ok || !now.Before(until) {
+				continue
+			}
 		}
 		accountFiltered = append(accountFiltered, c)
 	}
@@ -138,7 +161,7 @@ var usageSupportedProviders = []string{
 	"commandcode", "commandcode-goat", "deeprelay", "deepseek", "gemini-cli", "gemini-web", "github", "glm", "glm-cn",
 	"grok-cli", "groq", "kimi", "kiro", "minimax", "minimax-cn", "minimax-code",
 	"minimax-code-global", "ollama", "opendesign",
-	"free-pi", "freebuff", "opencode-go", "opencode-zen", "qoder", "qoder-cn", "qoder-team", "trae",
+	"free-pi", "freebuff", "opencode-acp", "opencode-go", "opencode-zen", "qoder", "qoder-cn", "qoder-team", "synthetic", "trae",
 	"vercel-ai-gateway", "xiaomi-mimo", "zed",
 	"zcode",
 }
@@ -148,7 +171,7 @@ var usageSupportedProviders = []string{
 var usageApikeyProviders = []string{
 	"clinepass", "cloudflare-ai", "codebuddy-cn", "codebuddy-intl", "commandcode", "commandcode-goat", "deeprelay", "deepseek", "gemini-web", "glm",
 	"glm-cn", "groq", "kimi", "kiro", "minimax", "minimax-cn", "ollama",
-	"free-pi", "freebuff", "opencode-go", "opencode-zen", "opendesign", "qoder", "qoder-cn", "qoder-team",
+	"free-pi", "freebuff", "opencode-go", "opencode-zen", "opendesign", "qoder", "qoder-cn", "qoder-team", "synthetic",
 	"vercel-ai-gateway", "xiaomi-mimo",
 }
 
@@ -164,9 +187,32 @@ func strSliceContains(list []string, v string) bool {
 func isUsageEligibleConnection(c *models.ProviderConnection) bool {
 	p := providers.ResolveAlias(c.Provider)
 	if !strSliceContains(usageSupportedProviders, c.Provider) && !strSliceContains(usageSupportedProviders, p) {
-		return false
+		// A provider that reports its quota in response headers (issue
+		// #2137) has a reading to show even when no usage fetcher exists for
+		// it, so it belongs in the tracker like any other.
+		return connectionHasQuotaHeaders(c)
 	}
 	return c.AuthType == "oauth" || c.AuthType == "mcode-lease" || strSliceContains(usageApikeyProviders, c.Provider) || strSliceContains(usageApikeyProviders, p)
+}
+
+// connectionHasQuotaHeaders reports whether a connection can feed the
+// header-quota cache: its provider preset declares header names, or the
+// connection's own providerSpecificData overrides them.
+func connectionHasQuotaHeaders(c *models.ProviderConnection) bool {
+	cfg, ok := providers.KnownProviders[providers.ResolveAlias(c.Provider)]
+	if ok && cfg.QuotaHeaders.Enabled() {
+		return true
+	}
+	if c.Data == "" {
+		return false
+	}
+	var data map[string]any
+	if err := json.Unmarshal([]byte(c.Data), &data); err != nil {
+		return false
+	}
+	psd, _ := data["providerSpecificData"].(map[string]any)
+	names, ok := psd["quotaHeaders"].(map[string]any)
+	return ok && len(names) > 0
 }
 
 func uniqueSortedProviders(conns []*models.ProviderConnection) []string {

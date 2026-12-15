@@ -151,8 +151,8 @@ func ForwardMinimaxCode(w http.ResponseWriter, req *Request) error {
 	}
 	body := req.Body
 	if req.ClaudeClient {
-		body = translator.SanitizeClaudePassthrough(body, translator.ClaudeIntentionalPrefill(req.Body))
-		body = stripMinimaxOutputConfig(body)
+		body = translator.SanitizeClaudePassthrough(body, translator.ClaudeIntentionalPrefill(body))
+		body = stripMinimaxOutputConfigFor(body, req.ModelName)
 	} else {
 		body = EnsureClaudeMessagesFor(body, "minimax-code", req.ModelName)
 	}
@@ -279,6 +279,15 @@ func randomSessionID() string {
 
 // stripMinimaxOutputConfig removes output_config from Claude requests destined for MiniMax (upstream #820).
 func stripMinimaxOutputConfig(body []byte) []byte {
+	return stripMinimaxOutputConfigFor(body, "")
+}
+
+// stripMinimaxOutputConfigFor is stripMinimaxOutputConfig for one model: M4
+// accepts output_config.effort, so it keeps the knob (upstream 7bf4dac6).
+func stripMinimaxOutputConfigFor(body []byte, model string) []byte {
+	if model == "MiniMax-M4" {
+		return body
+	}
 	var m map[string]any
 	if err := json.Unmarshal(body, &m); err != nil {
 		return body

@@ -5,7 +5,11 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
+	"strings"
+
+	"9router/proxy/internal/pricing"
 )
 
 // ComboStrategy defines routing strategy, sticky limit, and judge model for a combo.
@@ -192,14 +196,19 @@ type SettingsData struct {
 	CavemanLanguage         string          `json:"cavemanLanguage,omitempty"`
 	CavemanInputMode        bool            `json:"cavemanInputMode,omitempty"`
 	CavemanPreserveKeywords string          `json:"cavemanPreserveKeywords,omitempty"`
-	PonytailEnabled         bool            `json:"ponytailEnabled"`
-	PonytailLevel           string          `json:"ponytailLevel"`
-	ADHDEnabled             bool            `json:"adhdEnabled"`
-	ADHDLevel               string          `json:"adhdLevel"`
-	SystemPromptEnabled     bool            `json:"systemPromptEnabled"`
-	SystemPromptPrefix      string          `json:"systemPromptPrefix,omitempty"`
-	SystemPromptSuffix      string          `json:"systemPromptSuffix,omitempty"`
-	HeadroomUrl             string          `json:"headroomUrl"`
+	// CavemanScopes scopes the Caveman switch and level to one API key or one
+	// model. Keys "key:<api key id>" and plain model ids (with an optional
+	// trailing "*") read as their own Caveman setting; an unset field falls
+	// back to the scope below it and ultimately to the global Caveman* fields.
+	CavemanScopes       map[string]CavemanScope `json:"cavemanScopes,omitempty"`
+	PonytailEnabled     bool                    `json:"ponytailEnabled"`
+	PonytailLevel       string                  `json:"ponytailLevel"`
+	ADHDEnabled         bool                    `json:"adhdEnabled"`
+	ADHDLevel           string                  `json:"adhdLevel"`
+	SystemPromptEnabled bool                    `json:"systemPromptEnabled"`
+	SystemPromptPrefix  string                  `json:"systemPromptPrefix,omitempty"`
+	SystemPromptSuffix  string                  `json:"systemPromptSuffix,omitempty"`
+	HeadroomUrl         string                  `json:"headroomUrl"`
 	// HeadroomEnabled is the master switch for in-flight compression. It is
 	// separate from HeadroomUrl because the URL has a default the panel fills
 	// in, so "a URL exists" cannot stand in for "the operator turned this on".
@@ -243,6 +252,10 @@ type SettingsData struct {
 	SemanticCacheEnabled    bool `json:"semanticCacheEnabled"`
 	SemanticCacheTTL        int  `json:"semanticCacheTTL,omitempty"`
 	SemanticCacheMaxEntries int  `json:"semanticCacheMaxEntries,omitempty"`
+	// IdempotencyWindowMs is the replay window for writes carrying an
+	// idempotency key, in milliseconds. Zero leaves the middleware's own
+	// default in place, which is the window the OmniRoute contract ships.
+	IdempotencyWindowMs int `json:"idempotencyWindowMs,omitempty"`
 	// ClaudeCacheTTL picks the prompt-cache window for the head anchors 9router
 	// writes onto Claude requests: "5m" (default) or "1h". The two are billed
 	// differently — a cache write costs 1.25x at 5m and 2x at 1h — and which is
@@ -272,11 +285,17 @@ type SettingsData struct {
 	// PerModelRateLimit caps requests per model on CUSTOM providers, so one hot
 	// model cannot drain a shared endpoint's quota. Nil means "not configured",
 	// which the resolver reads as the built-in default.
-	PerModelRateLimit   *PerModelRateLimitSettings `json:"perModelRateLimit,omitempty"`
-	EnableObservability bool                       `json:"enableObservability"`
-	ObservabilityMode   string                     `json:"observabilityMode,omitempty"`
-	RetentionDays       int                        `json:"retentionDays,omitempty"`
-	MaxRequestRecords   int                        `json:"maxRequestRecords,omitempty"`
+	PerModelRateLimit *PerModelRateLimitSettings `json:"perModelRateLimit,omitempty"`
+	// UserModelPricing is the operator price overlay (OmniRoute
+	// catalogUserPricing.ts, pricing source `user`): provider -> model ->
+	// per-1M-token rates that win over the synced catalog and the built-in
+	// tables in cost accounting and in GET /v1/models. Nil means "no
+	// operator prices", which leaves every catalog rate in force.
+	UserModelPricing    map[string]map[string]pricing.ModelPricing `json:"userModelPricing,omitempty"`
+	EnableObservability bool                                       `json:"enableObservability"`
+	ObservabilityMode   string                                     `json:"observabilityMode,omitempty"`
+	RetentionDays       int                                        `json:"retentionDays,omitempty"`
+	MaxRequestRecords   int                                        `json:"maxRequestRecords,omitempty"`
 	// UsageHistoryRetentionDays bounds how far back the usage ledger is kept.
 	// It is a separate knob from RetentionDays on purpose: that one governs
 	// requestDetails, which is diagnostics nothing bills from, while this one
@@ -308,6 +327,12 @@ type SettingsData struct {
 	TrayAppName    string `json:"trayAppName,omitempty"`
 	TrayIconURL    string `json:"trayIcon,omitempty"`
 
+	// AutoBackupEnabled turns the daily full database snapshot on. On by
+	// default: an operator must opt out, not in — losing the database to a
+	// bad import is unrecoverable without a copy (9router-pro pro.3/pro.5).
+	AutoBackupEnabled bool `json:"autoBackupEnabled"`
+	// AutoBackupKeep is how many daily snapshots survive retention.
+	AutoBackupKeep int `json:"autoBackupKeep,omitempty"`
 	// CodexPlanOrderEnabled turns on tier-first ordering for Codex connection
 	// rotation. Off by default: an operator who never asked for it must keep
 	// today's routing exactly.
@@ -373,6 +398,8 @@ func DefaultSettings() *SettingsData {
 		CompactEnabled:          false,
 		PromptCacheEnabled:      false,
 		AutoUpdate:              false,
+		AutoBackupEnabled:       true,
+		AutoBackupKeep:          7,
 		CapacityAdapter: map[string]CapacityAdapterEntry{
 			"vision":     {Enabled: true, RoundRobin: false, Models: []string{}},
 			"pdf":        {Enabled: false, RoundRobin: false, Models: []string{}},
@@ -432,8 +459,60 @@ func cloneSettings(s *SettingsData) *SettingsData {
 	out.ProviderOverrides = cloneProviderOverrides(s.ProviderOverrides)
 	out.ProviderThinking = cloneProviderThinking(s.ProviderThinking)
 	out.PerModelRateLimit = clonePerModelRateLimit(s.PerModelRateLimit)
+	out.CavemanScopes = maps.Clone(s.CavemanScopes)
 	out.CodexPlanOrderTiers = slices.Clone(s.CodexPlanOrderTiers)
 	return &out
+}
+
+// CavemanScope is one scoped Caveman override, keyed in CavemanScopes by
+// "key:<api key id>" or by a model id. A nil Enabled or empty Level means
+// "inherit the scope below", so a scope that names only a level keeps the
+// global switch and one that names only a switch keeps the global level.
+type CavemanScope struct {
+	Enabled *bool  `json:"enabled,omitempty"`
+	Level   string `json:"level,omitempty"`
+}
+
+// CavemanScoped resolves the effective Caveman switch and level for one key
+// and model. Precedence is model scope, then key scope, then the global
+// Caveman fields. A model scope key ending in "*" matches every model with
+// that prefix; the exact id always wins over a wildcard.
+func (s *SettingsData) CavemanScoped(keyID, model string) (enabled bool, level string) {
+	if s == nil {
+		return false, ""
+	}
+	enabled, level = s.CavemanEnabled, s.CavemanLevel
+	for _, sc := range [...]CavemanScope{s.modelScope(model), s.keyScope(keyID)} {
+		if sc.Enabled != nil {
+			enabled = *sc.Enabled
+		}
+		if sc.Level != "" {
+			level = sc.Level
+		}
+	}
+	return enabled, level
+}
+
+func (s *SettingsData) modelScope(model string) CavemanScope {
+	if len(s.CavemanScopes) == 0 || model == "" {
+		return CavemanScope{}
+	}
+	if sc, ok := s.CavemanScopes[model]; ok {
+		return sc
+	}
+	for pattern, sc := range s.CavemanScopes {
+		if prefix, ok := strings.CutSuffix(pattern, "*"); ok && prefix != "" && strings.HasPrefix(model, prefix) {
+			return sc
+		}
+	}
+	return CavemanScope{}
+}
+
+func (s *SettingsData) keyScope(keyID string) CavemanScope {
+	if len(s.CavemanScopes) == 0 || keyID == "" {
+		return CavemanScope{}
+	}
+	return s.CavemanScopes["key:"+keyID]
 }
 
 // clonePerModelRateLimit deep-copies the per-model cap block. Every other map

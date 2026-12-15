@@ -50,6 +50,28 @@ func validateProviderKey(ctx context.Context, provider string, cfg providers.Pro
 	switch provider {
 	case "opencode", "opencode-go":
 		return validateOpencode(ctx, cfg, psd, apiKey)
+	case "kimi", "kimi-coding":
+		// A Moonshot platform key (any credential that is not an sk-kimi-
+		// Kimi Code key) must be proven on the platform, whose models
+		// endpoint answers a plain Bearer GET (upstream decolua/9router
+		// 107ee2be: the coding endpoint rejects platform keys).
+		if providers.IsKimiPlatformAPIKeyShape(apiKey) {
+			status, _, err := validateProbeDo(ctx, http.MethodGet,
+				providers.KimiPlatformModelsURL,
+				map[string]string{"Authorization": "Be" + "arer " + apiKey, "Accept": "application/json"}, nil)
+			if err != nil {
+				return validateOutcome{supported: true, message: err.Error()}
+			}
+			if status == http.StatusUnauthorized || status == http.StatusForbidden {
+				return validateOutcome{supported: true, message: "Invalid API key"}
+			}
+			if status < 200 || status >= 300 {
+				return validateOutcome{supported: true, message: fmt.Sprintf("Moonshot platform error (%d)", status)}
+			}
+			return validateOutcome{valid: true, supported: true}
+		}
+		// A Kimi Code key keeps the generic coding-endpoint probe.
+		return validateGeneric(ctx, provider, cfg, apiKey)
 	case "cloudflare-ai":
 		return validateCloudflareAI(ctx, cfg, apiKey, psd)
 	case "azure":
@@ -109,6 +131,23 @@ func validateProviderKey(ctx context.Context, provider string, cfg providers.Pro
 		}
 		if status < 200 || status >= 300 {
 			return validateOutcome{supported: true, message: fmt.Sprintf("DeepRelay API error (%d)", status)}
+		}
+		return validateOutcome{valid: true, supported: true}
+	case "desearch":
+		// Upstream probeDesearchApiKey (decolua/9router 99cbcc8a): the balance
+		// endpoint proves the key with a raw Authorization header, no Bearer.
+		headers := validateAuthHeaders(cfg, apiKey)
+		headers["Accept"] = "application/json"
+		status, _, err := validateProbeDo(ctx, http.MethodGet,
+			"https://api.desearch.ai/desearch/balance", headers, nil)
+		if err != nil {
+			return validateOutcome{supported: true, message: err.Error()}
+		}
+		if status == http.StatusUnauthorized || status == http.StatusForbidden {
+			return validateOutcome{supported: true, message: "Invalid API key"}
+		}
+		if status < 200 || status >= 300 {
+			return validateOutcome{supported: true, message: fmt.Sprintf("Desearch API error (%d)", status)}
 		}
 		return validateOutcome{valid: true, supported: true}
 	case "v1m":

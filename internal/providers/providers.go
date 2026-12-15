@@ -26,12 +26,32 @@ type ProviderConfig struct {
 	SearchURL     string            // /v1/search endpoint. Empty means the provider has no search lane.
 	SearchMethod  string            // HTTP method for search: GET or POST (default POST)
 	UsageURL      string            // override /usage endpoint (quota tracker)
+	// QuotaHeaders names the upstream response headers that carry one quota
+	// window (issue #2137). Set, every forwarded response's headers are
+	// parsed for a quota reading the dashboard quota tracker can serve
+	// without an extra usage call. Empty disables capture. An operator
+	// override per connection lives in providerSpecificData.quotaHeaders
+	// and wins over this preset.
+	QuotaHeaders HeaderQuotaNames
 	// ClaudeMessagesURL is the Claude Messages endpoint of a provider that
 	// serves both wires on one credential (upstream registry `transports[]`,
 	// e.g. alitp-intl). Empty means the provider has a single OpenAI lane and
 	// BaseURL is the only endpoint; set, a /v1/messages request is dialled
 	// here instead of BaseURL, with no other routing change.
 	ClaudeMessagesURL string
+	// ClaudeAuthHeader and ClaudeAuthScheme name the credential header the
+	// Claude Messages lane reads when it differs from the OpenAI lane's
+	// (upstream transports[].auth of the "claude" format, e.g. qwencloud takes
+	// a raw x-api-key where its OpenAI lane takes an Authorization bearer).
+	// Empty falls back to AuthHeader/AuthScheme.
+	ClaudeAuthHeader string
+	ClaudeAuthScheme string
+	// ResponsesURL is the OpenAI Responses endpoint of a provider that serves
+	// both lanes on one credential (upstream registry `transports[]` entry of
+	// format "openai-responses"). Empty means the provider has a single OpenAI
+	// lane and BaseURL is the only endpoint; set, a /v1/responses request is
+	// dialled here instead of BaseURL, with no other routing change.
+	ResponsesURL string
 	// ThinkingFormat mirrors the upstream registry's transport.thinkingFormat:
 	// the wire dialect this provider expects for reasoning fields ("" = the
 	// model's capability decides). Consumed by internal/thinking.resolveFormat.
@@ -105,6 +125,25 @@ type ProviderConfig struct {
 	ProxyPoolID string
 	// StallTimeoutMs is the optional per-provider stall timeout in milliseconds.
 	StallTimeoutMs int `json:"stallTimeoutMs,omitempty"`
+}
+
+// HeaderQuotaNames names the upstream response headers that carry one quota
+// window (issue #2137). Every field is optional individually: a response
+// may carry only part of the set, and a missing header must never be read
+// as zero. The type lives here, next to ProviderConfig, so the registry
+// presets and internal/headerquota share one definition without a cycle.
+type HeaderQuotaNames struct {
+	Limit     string `json:"limit,omitempty"`
+	Used      string `json:"used,omitempty"`
+	Remaining string `json:"remaining,omitempty"`
+	Reset     string `json:"reset,omitempty"`
+}
+
+// Enabled reports whether any header name is configured. This is the sole
+// opt-in for header-quota capture: no names, no capture.
+func (n HeaderQuotaNames) Enabled() bool {
+	return strings.TrimSpace(n.Limit) != "" || strings.TrimSpace(n.Used) != "" ||
+		strings.TrimSpace(n.Remaining) != "" || strings.TrimSpace(n.Reset) != ""
 }
 
 // AnthropicAPIVersion is the anthropic-version value an Anthropic-shaped

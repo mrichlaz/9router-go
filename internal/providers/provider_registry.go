@@ -235,6 +235,19 @@ var ProviderRegistry = map[string]ProviderMeta{
 		Website:      "https://www.codebuddy.ai",
 		Notice:       &Notice{SignupURL: "https://www.codebuddy.ai"},
 	},
+	"workbuddy": {
+		ID:                "workbuddy",
+		Name:              "WorkBuddy",
+		Alias:             "wb",
+		Category:          CategoryOAuth,
+		Color:             "#1A73E8",
+		Icon:              "smart_toy",
+		AuthModes:         []string{"oauth"},
+		PassthroughModels: true,
+		ServiceKinds:      []string{"llm"},
+		Website:           "https://www.workbuddy.ai",
+		Notice:            &Notice{Text: "Tencent WorkBuddy account sign-in (device flow). Streaming-only gateway; the model catalog is discovered from the account.", SignupURL: "https://www.workbuddy.ai"},
+	},
 	"codebuddy-cn": {
 		ID:           "codebuddy-cn",
 		Name:         "CodeBuddy CN",
@@ -374,6 +387,22 @@ var ProviderRegistry = map[string]ProviderMeta{
 		Website:      "https://chatgpt.com/codex",
 		Notice:       &Notice{SignupURL: "https://chatgpt.com/codex"},
 	},
+	// ChatGPT (plan) — "Sign in with ChatGPT" (SIWC). Separate from codex: the
+	// plan quota is spent on the public Responses API, not the Codex backend
+	// (upstream decolua/9router 91c02d64, providers/registry/chatgpt.js).
+	"chatgpt": {
+		ID:                "chatgpt",
+		Name:              "ChatGPT (plan)",
+		Alias:             "cgt",
+		Category:          CategoryOAuth,
+		Color:             "#10A37F",
+		Icon:              "chat",
+		AuthModes:         []string{"oauth"},
+		PassthroughModels: true,
+		ServiceKinds:      []string{"llm"},
+		Website:           "https://chatgpt.com",
+		Notice:            &Notice{Text: "Sign in with your ChatGPT account to use the plan's included usage through the official Responses API. Preview limits apply; this is separate from Codex and ChatGPT Web.", SignupURL: "https://chatgpt.com"},
+	},
 	"qoder-cn": {
 		ID:           "qoder-cn",
 		Name:         "Qoder CN",
@@ -422,7 +451,7 @@ var ProviderRegistry = map[string]ProviderMeta{
 		Icon:         "auto_awesome",
 		Priority:     280,
 		AuthModes:    []string{"oauth", "apikey"},
-		ServiceKinds: []string{"llm", "image", "video", "webSearch"},
+		ServiceKinds: []string{"llm", "image", "video", "webSearch", "stt", "tts"},
 		Website:      "https://x.ai",
 		Notice:       &Notice{APIKeyURL: "https://console.x.ai"},
 	},
@@ -507,6 +536,28 @@ var ProviderRegistry = map[string]ProviderMeta{
 		ServiceKinds: []string{"llm"},
 		Website:      "https://github.com/google-gemini/gemini-cli",
 		Notice:       &Notice{Text: "Risk Notice: This provider uses a personal OAuth session not officially licensed for proxy gateways. Account may be restricted or suspended by the upstream provider. Use at your own risk.", SignupURL: "https://github.com/google-gemini/gemini-cli"},
+	},
+	// Google AI Ultra plan — the per-user-quota lane on the Gemini
+	// Interactions API. Registration parity with upstream decolua/9router
+	// (a8dada61, re-enabled with Flash-Lite caps by d661a58a): the catalog
+	// values, models and caps are ported here; the Interactions executor and
+	// the DPoP-bound OAuth exchange are that upstream port's own work and are
+	// deliberately not part of this entry (see the PR body).
+	"google-ai-plan": {
+		ID:           "google-ai-plan",
+		Name:         "Google AI Ultra",
+		Alias:        "gaip",
+		Category:     CategoryOAuth,
+		Priority:     20,
+		Color:        "#4285F4",
+		Icon:         "diamond",
+		ServiceKinds: []string{"llm"},
+		Usage:        true,
+		Website:      "https://ai.dev/connect",
+		Notice: &Notice{
+			Text:      "Requires an active Google AI Ultra plan; requests follow the Gemini API Unpaid Services terms (Google may use and review prompts), so avoid confidential code.",
+			SignupURL: "https://ai.dev/ultra",
+		},
 	},
 	"kiro": {
 		ID:           "kiro",
@@ -1148,6 +1199,19 @@ var ProviderRegistry = map[string]ProviderMeta{
 		Website:      "https://deepseek.com",
 		Notice:       &Notice{APIKeyURL: "https://platform.deepseek.com/api_keys"},
 	},
+	"desearch": {
+		ID:           "desearch",
+		Name:         "Desearch",
+		Alias:        "desearch",
+		Category:     CategoryAPIKey,
+		AuthType:     "apikey",
+		Color:        "#1E4094",
+		Icon:         "search",
+		Priority:     999,
+		ServiceKinds: []string{"webSearch"},
+		Website:      "https://desearch.ai",
+		Notice:       &Notice{APIKeyURL: "https://console.desearch.ai/"},
+	},
 	"agy-acp": {
 		ID:           "agy-acp",
 		Name:         "Antigravity CLI (ACP)",
@@ -1159,6 +1223,19 @@ var ProviderRegistry = map[string]ProviderMeta{
 		ServiceKinds: []string{"llm"},
 		Website:      "https://antigravity.google",
 		Notice:       &Notice{Text: "Risk Notice: This provider drives the official `agy` CLI over Agent Client Protocol. Google's Antigravity Additional Terms of Service section 6 and FAQ state that wrapping agy in third-party tools and automating account rotation are not supported and may suspend your account. Multi-account failover is OFF by default. Install agy >= 1.5.0 (AGY_PATH overrides the binary), then either reference an existing Antigravity OAuth connection or import a refresh token. Use at your own risk.", SignupURL: "https://antigravity.google"},
+	},
+	"opencode-acp": {
+		ID:           "opencode-acp",
+		Name:         "OpenCode CLI (ACP)",
+		Alias:        "ocacp",
+		Category:     CategoryFree,
+		Color:        "#E87040",
+		Icon:         "terminal",
+		Priority:     41,
+		NoAuth:       true,
+		ServiceKinds: []string{"llm"},
+		Website:      "https://opencode.ai",
+		Notice:       &Notice{Text: "Install the official OpenCode CLI (>= 2.5.0; OPENCODE_PATH overrides the binary) and run `opencode auth login` for the paid models, or use it unsigned for the free tier. The agent runs with its own tools denied, so it can only call the tools the request declared."},
 	},
 	"devin-cli": {
 		ID:           "devin-cli",
@@ -1465,17 +1542,21 @@ var ProviderRegistry = map[string]ProviderMeta{
 		Notice:       &Notice{APIKeyURL: "https://platform.minimaxi.com/user-center/basic-information/interface-key"},
 	},
 	"minimax": {
-		ID:           "minimax",
-		Name:         "Minimax Coding",
-		Alias:        "minimax",
-		Category:     CategoryAPIKey,
-		AuthType:     "apikey",
-		Color:        "#7C3AED",
-		Icon:         "memory",
-		Priority:     90,
-		ServiceKinds: []string{"llm", "image", "tts", "webSearch"},
-		Website:      "https://www.minimaxi.com",
-		Notice:       &Notice{APIKeyURL: "https://platform.minimaxi.com/user-center/basic-information/interface-key"},
+		ID:       "minimax",
+		Name:     "Minimax Coding",
+		Alias:    "minimax",
+		Category: CategoryAPIKey,
+		AuthType: "apikey",
+		Color:    "#7C3AED",
+		Icon:     "memory",
+		Priority: 90,
+		// MiniMax lists new models before the table knows them; the live
+		// catalogue resolves them, and any other id the account has is still
+		// accepted (upstream registry passthroughModels).
+		PassthroughModels: true,
+		ServiceKinds:      []string{"llm", "image", "tts", "webSearch"},
+		Website:           "https://www.minimaxi.com",
+		Notice:            &Notice{APIKeyURL: "https://platform.minimaxi.com/user-center/basic-information/interface-key"},
 	},
 	"mmf": {
 		ID:           "mmf",
@@ -1872,6 +1953,52 @@ var ProviderRegistry = map[string]ProviderMeta{
 		ServiceKinds: []string{"llm", "embedding", "image"},
 		Website:      "https://www.tokenrouter.com",
 		Notice:       &Notice{Text: "OpenAI-compatible gateway. 300+ models (OpenAI, Claude, Gemini, Qwen, DeepSeek, Kimi, GLM, dsb).", APIKeyURL: "https://www.tokenrouter.com"},
+	},
+	"orcarouter": {
+		ID:           "orcarouter",
+		Name:         "OrcaRouter",
+		Alias:        "orcarouter",
+		Category:     CategoryAPIKey,
+		AuthType:     "apikey",
+		Color:        "#0EA5E9",
+		Icon:         "hub",
+		ServiceKinds: []string{"llm"},
+		Website:      "https://orcarouter.ai",
+		Notice:       &Notice{Text: "OpenAI-compatible gateway. 40+ providers (OpenAI, Claude, Gemini, DeepSeek, Grok, Qwen, Kimi, GLM). Rate limits are per workspace — account rotation only helps keys from different workspaces.", APIKeyURL: "https://orcarouter.ai"},
+		// The catalogue is keyed and the seed list is only a hint, so any
+		// prefixed id an account has is accepted (upstream passthroughModels).
+		PassthroughModels: true,
+		ModelsFetcher:     &Fetcher{URL: "https://api.orcarouter.ai/v1/models", Type: "openai"},
+	},
+	"totu-ai": {
+		ID:           "totu-ai",
+		Name:         "TOTU AI",
+		Alias:        "totu-ai",
+		Category:     CategoryAPIKey,
+		AuthType:     "apikey",
+		Color:        "#8B5CF6",
+		Icon:         "bolt",
+		ServiceKinds: []string{"llm"},
+		Website:      "https://totu-ai.com",
+		Notice:       &Notice{Text: "OpenAI-compatible NewAPI gateway. Models and credentials are managed through the TOTU AI dashboard; the catalogue is fetched live from the provider.", APIKeyURL: "https://totu-ai.com"},
+		// The catalogue is keyed and the seed list is only a hint, so any
+		// id the account holds is accepted (upstream passthroughModels).
+		PassthroughModels: true,
+		ModelsFetcher:     &Fetcher{URL: "https://totu-ai.com/v1/models", Type: "openai"},
+	},
+	"nodecode": {
+		ID:                "nodecode",
+		Name:              "Nodecode",
+		Alias:             "nodecode",
+		Category:          CategoryAPIKey,
+		AuthType:          "apikey",
+		Color:             "#EF4444",
+		Icon:              "bolt",
+		ServiceKinds:      []string{"llm"},
+		Website:           "https://nodecode.ai/cyber",
+		Notice:            &Notice{Text: "Zero-data-retention OpenAI-compatible API serving Cyber v1 (nodecode-cyber-v1). Live model metadata is fetched from /v1/models.", APIKeyURL: "https://nodecode.ai/account/keys"},
+		PassthroughModels: true,
+		ModelsFetcher:     &Fetcher{URL: "https://api.nodecode.ai/v1/models", Type: "openai"},
 	},
 	"topaz": {
 		ID:           "topaz",

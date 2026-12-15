@@ -60,6 +60,10 @@ func AntigravityNumericSessionID(sessionID string) string {
 	return "-" + strconv.FormatUint(n, 10)
 }
 
+// antigravitySamplingParams are the generationConfig members Gemini 4 models
+// reject; the native client never sends them (upstream stripGemini4SamplingParams).
+var antigravitySamplingParams = [...]string{"temperature", "topP", "topK"}
+
 // antigravityBuildRequestID builds the IDE request ID in the same shape as the
 // Next.js reference: agent/<conversationId>/<ts>/<trajectoryId>/<step>.
 func antigravityBuildRequestID(sessionID, model, requestType string, contentCount int) string {
@@ -70,6 +74,37 @@ func antigravityBuildRequestID(sessionID, model, requestType string, contentCoun
 	trajectoryID := antigravityUUIDFromSeed(fmt.Sprintf("antigravity:trajectory:%s:%s:%s", sessionID, model, requestType))
 	step := max(contentCount*2-1, 1)
 	return fmt.Sprintf("agent/%s/%d/%s/%d", conversationID, time.Now().UnixMilli(), trajectoryID, step)
+}
+
+// antigravityIdentityLabels mirrors buildIdentityLabels: the native trajectory
+// labels the IDE client sends beside its requestId (upstream 2ed59a16). They
+// describe the same trajectory and step as the id, so both are built together.
+func antigravityIdentityLabels(trajectoryID string, step int, isClaude bool) map[string]string {
+	usedClaude := "false"
+	if isClaude {
+		usedClaude = "true"
+	}
+	return map[string]string{
+		"last_step_index":          strconv.Itoa(max(step-1, 0)),
+		"trajectory_id":            trajectoryID,
+		"used_claude":              usedClaude,
+		"used_claude_conservative": usedClaude,
+	}
+}
+
+// antigravityIdentityForID derives the native identity for a requestId that is
+// already in the IDE shape: the client's own trajectory and step, so the labels
+// cannot contradict the id (upstream buildIdeIdentity).
+func antigravityIdentityForID(requestID, model string) (map[string]string, bool) {
+	parts := strings.Split(requestID, "/")
+	if len(parts) != 5 {
+		return nil, false
+	}
+	step, err := strconv.Atoi(parts[4])
+	if err != nil {
+		step = 1
+	}
+	return antigravityIdentityLabels(parts[3], step, strings.Contains(strings.ToLower(model), "claude")), true
 }
 
 // isHydrogenModel reports whether modelName identifies a Gemini 4 Hydrogen
@@ -232,6 +267,53 @@ func replaceThoughtSignaturesRecursive(v any, replacement string) {
 // fixup: role correction for functionResponse, stripping of thought-only parts
 // that Gemini 3 rejects, and backfilling of thoughtSignature on functionCall
 // parts (parity with open-sse/executors/antigravity.js).
+// antigravityTotalTokensBlock matches Claude Code's rolling token-budget
+// notice, a whole user text block shaped <total_tokens>...</total_tokens>.
+// Vertex rejects it when the same turn is a tool result.
+var antigravityTotalTokensBlock = regexp.MustCompile(`(?s)^<total_tokens>[\s\S]*</total_tokens>$`)
+
+// normalizeAntigravityToolResultTurns ports normalizeClaudeToolResultTurns: in a
+// pure functionResponse turn the responses go first, and the rolling
+// <total_tokens> budget block is dropped because Vertex rejects it inside a
+// tool result (upstream 2ed59a16).
+func normalizeAntigravityToolResultTurns(contents []GeminiContent) {
+	for i := range contents {
+		content := &contents[i]
+		if content.Role != "user" || len(content.Parts) == 0 {
+			continue
+		}
+		hasResponse, hasCall := false, false
+		for _, part := range content.Parts {
+			if part.FunctionResponse != nil {
+				hasResponse = true
+			}
+			if part.FunctionCall != nil {
+				hasCall = true
+			}
+		}
+		if !hasResponse || hasCall {
+			continue
+		}
+		kept := content.Parts[:0]
+		for _, part := range content.Parts {
+			if part.FunctionResponse == nil && part.Text != "" && antigravityTotalTokensBlock.MatchString(strings.TrimSpace(part.Text)) {
+				continue
+			}
+			kept = append(kept, part)
+		}
+		responses := make([]GeminiPart, 0, len(kept))
+		others := make([]GeminiPart, 0, len(kept))
+		for _, part := range kept {
+			if part.FunctionResponse != nil {
+				responses = append(responses, part)
+			} else {
+				others = append(others, part)
+			}
+		}
+		content.Parts = append(responses, others...)
+	}
+}
+
 func fixAntigravityContents(req *GeminiRequest, model string) bool {
 	if req == nil || len(req.Contents) == 0 {
 		return false
@@ -338,7 +420,13 @@ func WrapForAntigravity(geminiBody []byte, projectID, modelName string, sessionI
 		rawSession = strings.TrimSpace(sessionID[0])
 	}
 
+	sess := projectID
+	if rawSession != "" {
+		sess = rawSession
+	}
+
 	contentCount := 1
+	var cleanedReq *GeminiRequest
 	var geminiReq GeminiRequest
 	if err := json.Unmarshal(geminiBody, &geminiReq); err == nil {
 		contentCount = len(geminiReq.Contents)
@@ -350,23 +438,53 @@ func WrapForAntigravity(geminiBody []byte, projectID, modelName string, sessionI
 			geminiReq.SessionID = numeric
 		}
 		fixAntigravityContents(&geminiReq, modelName)
+		normalizeAntigravityToolResultTurns(geminiReq.Contents)
 		ensureAntigravityIdentity(&geminiReq)
-		cleanedReq := StripCompetitivePrompts(&geminiReq)
-		if len(cleanedReq.Tools) > 0 {
-			cloaked, _ := CloakAntigravityRequest(cleanedReq, "")
-			cleanedReq = cloaked
+		stripped := StripCompetitivePrompts(&geminiReq)
+		if len(stripped.Tools) > 0 {
+			cloaked, _ := CloakAntigravityRequest(stripped, "")
+			stripped = cloaked
 		}
-		if cloakedBytes, err := json.Marshal(cleanedReq, json.Deterministic(true)); err == nil {
-			geminiBody = cloakedBytes
+		// Gemini 4 models reject the sampling parameters; the native client
+		// never sends them (upstream stripGemini4SamplingParams).
+		if isHydrogenModel(modelName) && len(stripped.GenerationConfig) > 0 {
+			var genConfig map[string]any
+			if json.Unmarshal(stripped.GenerationConfig, &genConfig) == nil {
+				for _, k := range antigravitySamplingParams {
+					delete(genConfig, k)
+				}
+				if reduced, err := json.Marshal(genConfig, json.Deterministic(true)); err == nil {
+					stripped.GenerationConfig = reduced
+				}
+			}
+		}
+		cleanedReq = stripped
+	}
+
+	// One identity per call: the wrapper's requestId and the labels riding
+	// inside the request beside sessionId are derived from the same
+	// trajectory and step, so the two can never contradict each other
+	// (upstream 2ed59a16).
+	requestID := antigravityBuildRequestID(sess, modelName, "agent", contentCount)
+	var identityLabels map[string]string
+	if labels, ok := antigravityIdentityForID(requestID, modelName); ok {
+		identityLabels = labels
+	}
+	if cleanedReq != nil {
+		if cleanedReq.Labels == nil {
+			cleanedReq.Labels = make(map[string]string, len(identityLabels))
+		}
+		for k, v := range identityLabels {
+			// The identity wins on collision: caller labels are metadata
+			// the IDE sends; the identity labels describe the wire id.
+			cleanedReq.Labels[k] = v
+		}
+		if cleanedBytes, err := json.Marshal(cleanedReq, json.Deterministic(true)); err == nil {
+			geminiBody = cleanedBytes
 		}
 	}
 	geminiBody = hardenAntigravityRequest(geminiBody, modelName)
 	geminiBody = antigravityCanonicalThinkingLevel(geminiBody)
-
-	sess := projectID
-	if rawSession != "" {
-		sess = rawSession
-	}
 
 	wrapper := AntigravityRequest{
 		Project:   projectID,
@@ -375,8 +493,13 @@ func WrapForAntigravity(geminiBody []byte, projectID, modelName string, sessionI
 		// Omit RequestType (was "agent"): parity with decolua/9router#3986.
 		// Google rejects agent-bucketed requests with false 429s; requestId
 		// keeps its existing agent/<...>/<...>/<...>/<step> shape.
-		RequestID: antigravityBuildRequestID(sess, modelName, "agent", contentCount),
+		RequestID: requestID,
 		Request:   geminiBody,
+	}
+	// Native trajectory labels beside the id: the same labels the inner
+	// request carries.
+	if identityLabels != nil {
+		wrapper.Labels = identityLabels
 	}
 	out, err := json.Marshal(wrapper, json.Deterministic(true))
 	if err != nil {

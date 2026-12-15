@@ -80,6 +80,13 @@ var KnownProviders = map[string]ProviderConfig{
 		AuthHeader: "Authorization",
 		AuthScheme: "bearer",
 	},
+	"desearch": {
+		BaseURL:      "https://api.desearch.ai/web",
+		AuthHeader:   "authorization",
+		AuthScheme:   "raw",
+		SearchURL:    "https://api.desearch.ai/web",
+		SearchMethod: "GET",
+	},
 	// DeepSeek Web: the consumer chat site reached with the credential a browser
 	// login leaves behind, mirrored from OmniRoute
 	// open-sse/config/providers/registry/deepseek/web/index.ts. It is a distinct
@@ -161,7 +168,7 @@ var KnownProviders = map[string]ProviderConfig{
 		DefaultAPIKey: "public",
 		NoAuth:        true,
 		SystemoneURL:  "https://opencode.ai/zen/v1/systemone",
-		StaticHeaders: map[string]string{"x-opencode-client": "cli", "User-Agent": "opencode/latest/2.1.4/cli"},
+		StaticHeaders: map[string]string{"x-opencode-client": "cli", "User-Agent": "opencode/latest/2.5.1/cli"},
 	},
 	// Pay-as-you-go lane (upstream open-sse/providers/registry/opencode-zen.js):
 	// a key is required, and the same key answers /chat/completions, /messages
@@ -204,6 +211,22 @@ var KnownProviders = map[string]ProviderConfig{
 		AuthHeader: "Authorization",
 		AuthScheme: "bearer",
 		Format:     "gemini-openai",
+	},
+	// Google AI Ultra plan — the per-user-quota lane on the Gemini
+	// Interactions API (upstream decolua/9router a8dada61 registry
+	// transport). Registration parity only: the Interactions executor that
+	// dials /interactions:createPerUserQuota and the DPoP-bound OAuth token
+	// exchange are that upstream port's own work and are NOT in this port, so
+	// a chat request on this base is answered by the upstream (404/403)
+	// rather than silently misrouted.
+	"google-ai-plan": {
+		BaseURL:    "https://generativelanguage.googleapis.com/v1beta",
+		AuthHeader: "Authorization",
+		AuthScheme: "bearer",
+		Format:     "gemini-native",
+		StaticHeaders: map[string]string{
+			"User-Agent": "opencode/2.5.1",
+		},
 	},
 	// Gemini Web: gemini.google.com reached directly over HTTP, the way the
 	// page's own JavaScript reaches it. This was never an API — but it is an
@@ -255,6 +278,8 @@ var KnownProviders = map[string]ProviderConfig{
 		AuthScheme: "bearer",
 		ImageURL:   "https://api.x.ai/v1/images/generations",
 		VideoURL:   "https://api.x.ai/v1/videos",
+		TTSURL:     "https://api.x.ai/v1/tts",
+		STTURL:     "https://api.x.ai/v1/stt",
 	},
 	"cohere": {
 		BaseURL:    "https://api.cohere.ai/v1/chat/completions",
@@ -349,9 +374,10 @@ var KnownProviders = map[string]ProviderConfig{
 		AuthScheme: "bearer",
 	},
 	"opencode-go": {
-		BaseURL:    "https://opencode.ai/inference/go/openai/v1/chat/completions",
-		AuthHeader: "Authorization",
-		AuthScheme: "bearer",
+		BaseURL:      "https://opencode.ai/inference/go/openai/v1/chat/completions",
+		AuthHeader:   "Authorization",
+		AuthScheme:   "bearer",
+		SystemoneURL: "https://opencode.ai/inference/go/systemone/v1/systemone",
 	},
 	"venice": {
 		BaseURL:        "https://api.venice.ai/api/v1/chat/completions",
@@ -459,6 +485,27 @@ var KnownProviders = map[string]ProviderConfig{
 			"x-codebuddy-request": "1",
 		},
 	},
+	// WorkBuddy (Tencent) — "Sign in with WorkBuddy" device-flow plan traffic on
+	// its own gateway, a separate product from CodeBuddy CN/Intl with its own
+	// host, account and catalogue (upstream decolua/9router 91c02d64,
+	// open-sse/config/workbuddy.js). The channel-attribution headers ride every
+	// route, including the auth routes, so the executor cannot synthesise them
+	// per request the way CodeBuddy does.
+	"workbuddy": {
+		BaseURL:        "https://www.workbuddy.ai/v2/chat/completions",
+		AuthHeader:     "Authorization",
+		AuthScheme:     "bearer",
+		ThinkingFormat: "openai",
+		StaticHeaders: map[string]string{
+			"User-Agent":       workbuddyUserAgent,
+			"X-Product":        "SaaS",
+			"X-IDE-Type":       "WorkBuddy",
+			"X-IDE-Name":       "WorkBuddy",
+			"X-IDE-Version":    workbuddyUAVersion,
+			"X-Requested-With": "XMLHttpRequest",
+			"X-Domain":         "www.workbuddy.ai",
+		},
+	},
 	"gitlab": {
 		BaseURL:    "https://gitlab.com/api/v4/chat/completions",
 		AuthHeader: "Authorization",
@@ -522,6 +569,16 @@ var KnownProviders = map[string]ProviderConfig{
 		AuthScheme:           "bearer",
 		Format:               "openai",
 		PreserveCacheControl: true,
+		// Two more lanes on the same key, from upstream registry/qwencloud.js
+		// transports[] entries of format "claude" and "openai-responses". A
+		// /v1/messages request is dialled on the Anthropic-shaped endpoint and
+		// keeps the caller's Claude body; a /v1/responses request is dialled on
+		// the Responses endpoint and keeps its own. The Messages endpoint reads
+		// a raw x-api-key, not the Authorization bearer the other two use.
+		ClaudeMessagesURL: "https://token-plan.maas.qwencloudapi.com/apps/anthropic/v1/messages",
+		ClaudeAuthHeader:  "x-api-key",
+		ClaudeAuthScheme:  "raw",
+		ResponsesURL:      "https://token-plan.maas.qwencloudapi.com/compatible-mode/v1/responses",
 	},
 	"autoclaw": {
 		BaseURL:    "https://autoglm-api.autoglm.ai",
@@ -561,6 +618,22 @@ var KnownProviders = map[string]ProviderConfig{
 		AuthHeader: "Authorization",
 		AuthScheme: "bearer",
 		// No StaticHeaders: see "cline" above.
+	},
+	// MegaSeek (https://megaseek.dev/docs) is an OpenAI-compatible service
+	// that reports the plan's daily token quota in response headers on the
+	// normal chat call, daily-quota 429s included (issue #2137). The names
+	// are the documented preset; an operator can override them per
+	// connection with providerSpecificData.quotaHeaders.
+	"megaseek": {
+		BaseURL:    "https://api.megaseek.dev/v1/chat/completions",
+		AuthHeader: "Authorization",
+		AuthScheme: "bearer",
+		QuotaHeaders: HeaderQuotaNames{
+			Limit:     "x-quota-limit",
+			Used:      "x-quota-used",
+			Remaining: "x-quota-remaining",
+			Reset:     "x-quota-reset",
+		},
 	},
 	"perplexity-agent": {
 		BaseURL:    "https://api.perplexity.ai/v1/responses",
@@ -666,12 +739,13 @@ var KnownProviders = map[string]ProviderConfig{
 		AuthScheme: "raw",
 		StaticHeaders: map[string]string{
 			"anthropic-version":                         "2023-06-01",
-			"Anthropic-Beta":                            "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,context-management-2025-06-27,prompt-caching-scope-2026-01-05,advanced-tool-use-2025-11-20,effort-2025-11-24,structured-outputs-2025-12-15,fast-mode-2026-02-01,redact-thinking-2026-02-12,token-efficient-tools-2026-03-28,extended-cache-ttl-2025-04-11,thinking-display-updates-2026-08-18,inline-tools-2026-09-15,context-1m-2025-08-07,web-search-2025-03-05,tool-search-tool-2025-10-19,task-budgets-2026-03-13,cache-keepalive-2026-09-03,thinking-resumption-2026-07-17,thinking-token-count-2026-05-13,afk-mode-2026-01-31,advisor-tool-2026-03-01,cache-diagnosis-2026-04-07,files-api-2025-04-14,environments-2025-11-01,tool-provenance-2026-10-26,per-turn-control-2026-07-01,mid-conversation-tool-changes-2026-07-01,server-side-fallback-2026-06-01,program-use-case-ids-2026-09-17,server-side-fallback-2026-07-01,fallback-credit-2026-06-01,auto-mode-classifier-2026-07-16,claude-code-side-query-2026-09-29,dangerous-tool-use-2026-09-03,thinking-binding-controls-2026-08-01,message-threads-2026-08-12,mid-conversation-system-clear-at-2026-08-21",
+			"Anthropic-Beta":                            "claude-code-20250219,interleaved-thinking-2025-05-14,context-management-2025-06-27,per-turn-control-2026-07-01,mid-conversation-tool-changes-2026-07-01,inline-tools-2026-09-15,advisor-tool-2026-03-01,thinking-token-count-2026-05-13,advanced-tool-use-2025-11-20,effort-2025-11-24",
 			"Anthropic-Dangerous-Direct-Browser-Access": "true",
-			"User-Agent":                                "claude-cli/2.1.322 (external, sdk-cli)",
+			"User-Agent":                                "claude-cli/2.1.337 (external, cli)",
 			"X-App":                                     "cli",
-			"X-Stainless-Helper-Method":                 "stream",
 			"X-Stainless-Retry-Count":                   "0",
+			"X-Stainless-Runtime-Version":               "v26.12.1",
+			"X-Stainless-Package-Version":               "0.128.0",
 		},
 	},
 	"codex": {
@@ -684,6 +758,21 @@ var KnownProviders = map[string]ProviderConfig{
 			// Upstream sends `version` next to the User-Agent; the codex
 			// backend gates newer models on the pair.
 			"version": CodexCLIVersionHeader,
+		},
+	},
+	// ChatGPT (plan) — "Sign in with ChatGPT" (SIWC) plan-usage OAuth on the
+	// public Responses API, drawn from the plan quota and strictly separate
+	// from the codex backend above (upstream decolua/9router 91c02d64,
+	// open-sse/config/chatgpt.js + providers/registry/chatgpt.js). The plan
+	// scope is gated in the executor: a token issued without
+	// chatgpt.tokens.use.direct answers 403 rather than burning a request.
+	"chatgpt": {
+		BaseURL:    "https://api.openai.com/v1/responses",
+		AuthHeader: "Authorization",
+		AuthScheme: "bearer",
+		Format:     "openai-responses",
+		StaticHeaders: map[string]string{
+			"User-Agent": "9Router",
 		},
 	},
 	"grok-cli": {
@@ -777,12 +866,13 @@ var KnownProviders = map[string]ProviderConfig{
 		FetchMethod: "GET",
 	},
 	"firecrawl": {
-		// Firecrawl serves .dev, not .com; upstream hits
-		// https://api.firecrawl.dev/v1/scrape (registry/firecrawl.js:20).
-		BaseURL:    "https://api.firecrawl.dev/v1",
+		// Firecrawl serves .dev, not .com; upstream migrated the scrape call to
+		// v2 (decolua/9router e3b0ec5f, registry/firecrawl.js:20). v1 is gone —
+		// https://api.firecrawl.dev/v2/scrape.
+		BaseURL:    "https://api.firecrawl.dev/v2",
 		AuthHeader: "Authorization",
 		AuthScheme: "bearer",
-		FetchURL:   "https://api.firecrawl.dev/v1/scrape",
+		FetchURL:   "https://api.firecrawl.dev/v2/scrape",
 	},
 	"freebuff": {
 		BaseURL:    "https://www.codebuff.com/api/v1/chat/completions",
@@ -1129,6 +1219,16 @@ var KnownProviders = map[string]ProviderConfig{
 		AuthHeader: "Authorization",
 		AuthScheme: "bearer",
 	},
+	// opencode-acp: no HTTP endpoint — the executor spawns the official
+	// OpenCode CLI and speaks ACP over stdio. Kept separate from opencode,
+	// opencode-go and opencode-zen (HTTP).
+	"opencode-acp": {
+		BaseURL:    "opencode-acp://acp/stdio",
+		AuthHeader: "Authorization",
+		AuthScheme: "bearer",
+		// The CLI carries its own session; the gateway needs no key.
+		NoAuth: true,
+	},
 	"kilo-gateway": {
 		BaseURL:    "https://api.kilo.ai/api/gateway/chat/completions",
 		AuthHeader: "Authorization",
@@ -1180,6 +1280,20 @@ var KnownProviders = map[string]ProviderConfig{
 		AuthHeader:     "Authorization",
 		AuthScheme:     "bearer",
 		ThinkingFormat: "tokenrouter",
+	},
+	// TOTU AI — OpenAI-compatible NewAPI gateway (totu-ai.com). One bearer
+	// key reaches every model id it sells; the catalogue at /v1/models
+	// requires the key, so it is wired as a live fetch.
+	"totu-ai": {
+		BaseURL:    "https://totu-ai.com/v1/chat/completions",
+		AuthHeader: "Authorization",
+		AuthScheme: "bearer",
+	},
+	// Nodecode - OpenAI-compatible zero-data-retention API (https://nodecode.ai/cyber).
+	"nodecode": {
+		BaseURL:    "https://api.nodecode.ai/v1/chat/completions",
+		AuthHeader: "Authorization",
+		AuthScheme: "bearer",
 	},
 	"trae": {
 		BaseURL:    "https://core-normal.trae.ai/api/remote/v1",
@@ -1234,6 +1348,15 @@ var KnownProviders = map[string]ProviderConfig{
 	},
 	"atmorouter": {
 		BaseURL:    "https://atmorouter.dev/v1/chat/completions",
+		AuthHeader: "Authorization",
+		AuthScheme: "bearer",
+	},
+	// OrcaRouter — OpenAI-compatible aggregator (api.orcarouter.ai). One
+	// bearer key reaches every upstream model, addressed by a provider-
+	// prefixed id (openai/gpt-5, anthropic/claude-opus-4.8, …); the
+	// catalogue at /v1/models requires the key, so it is a live fetch.
+	"orcarouter": {
+		BaseURL:    "https://api.orcarouter.ai/v1/chat/completions",
 		AuthHeader: "Authorization",
 		AuthScheme: "bearer",
 	},

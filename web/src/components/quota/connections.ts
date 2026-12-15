@@ -1,6 +1,14 @@
 // Connection grouping, sorting and pagination helpers.
-import type { Pagination, ProviderConnectionLike, QuotaEntry, Totals } from './types'
-import { QUOTA_CACHE_KEY } from './types'
+import { calculatePercentage } from './format'
+import {
+  DEPLETED_QUOTA_THRESHOLD,
+  QUOTA_CACHE_KEY,
+  type NormalizedQuota,
+  type Pagination,
+  type ProviderConnectionLike,
+  type QuotaEntry,
+  type Totals,
+} from './types'
 
 
 export function getConnectionLabel(connection: ProviderConnectionLike): string | null {
@@ -43,6 +51,30 @@ export function groupConnectionsByProvider<T extends { provider: string }>(
   return Array.from(groups, ([provider, list]) => ({ provider, connections: list }))
 }
 
+/**
+ * Reorders provider groups to honour the operator's saved order.
+ *
+ * The stored list is a preference, not the source of truth for which providers
+ * exist: a provider the operator arranged but has since removed from the
+ * catalog is dropped, and a provider that appeared after they arranged the list
+ * lands after the ones they placed instead of vanishing or appearing on top.
+ * Without that repair a new provider would render below every arranged one —
+ * and a stale id would be a group that can never render.
+ */
+export function orderProviderGroups<T>(
+  groups: ProviderConnectionGroup<T>[],
+  order: readonly string[],
+): ProviderConnectionGroup<T>[] {
+  if (order.length === 0) return groups
+  const rank = new Map<string, number>()
+  order.forEach((provider, index) => rank.set(provider, index))
+  const arranged = groups
+    .filter((group) => rank.has(group.provider))
+    .sort((a, b) => rank.get(a.provider)! - rank.get(b.provider)!)
+  const rest = groups.filter((group) => !rank.has(group.provider))
+  return [...arranged, ...rest]
+}
+
 // Upstream emits Codex quota rows in this order. Unknown keys sort last but
 // keep a stable relative position, so a new window never displaces the known
 // ones.
@@ -54,6 +86,35 @@ export function getConnectionQuotaRemaining(
   if (!quota) return Number.POSITIVE_INFINITY
   if (typeof quota.remaining === 'number') return quota.remaining
   return Number.POSITIVE_INFINITY
+}
+
+// A connection with no finite quota total is not healthy by default: Ollama
+// Cloud reports "no usage limits" and must be unknown, never bulk-enabled as
+// available. Explicitly classified rows keep their status.
+export function getQuotaStatus(quota: NormalizedQuota): 'available' | 'depleted' | 'unknown' {
+  if (quota.quotaStatus) return quota.quotaStatus
+  if (!Number.isFinite(quota.total) || quota.total <= 0) return 'unknown'
+  const usedPercentage = calculatePercentage(quota.used, quota.total)
+  if (!Number.isFinite(usedPercentage)) return 'unknown'
+  return usedPercentage <= DEPLETED_QUOTA_THRESHOLD ? 'depleted' : 'available'
+}
+
+export function isConnectionQuotaUnknown(
+  connection: ProviderConnectionLike,
+  quotaData: Record<string, QuotaEntry | undefined>,
+): boolean {
+  const quotas = quotaData[connection.id]?.quotas || []
+  return quotas.length > 0 && quotas.every((quota) => getQuotaStatus(quota) === 'unknown')
+}
+
+export function isConnectionEligibleForBulkEnable(
+  connection: ProviderConnectionLike,
+  quotaData: Record<string, QuotaEntry | undefined>,
+): boolean {
+  const quotas = quotaData[connection.id]?.quotas || []
+  if (quotas.length === 0) return true
+  if (quotas.some((quota) => getQuotaStatus(quota) === 'depleted')) return false
+  return !isConnectionQuotaUnknown(connection, quotaData)
 }
 
 export function sortVisibleConnections<T extends ProviderConnectionLike>(
@@ -86,6 +147,9 @@ export function sortVisibleConnections<T extends ProviderConnectionLike>(
   }
 
   return [...connections].sort((a, b) => {
+    const statusRank = (conn: T) => (isConnectionQuotaUnknown(conn, quotaData) ? 1 : 0)
+    const statusDiff = statusRank(a) - statusRank(b)
+    if (statusDiff !== 0) return statusDiff
     const expiryDiff = getEarliestResetTime(a) - getEarliestResetTime(b)
     if (expiryDiff !== 0) return expiryDiff
     return (

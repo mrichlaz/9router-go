@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	json "encoding/json/v2"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -336,13 +337,19 @@ func passthroughResponses(w http.ResponseWriter, req *Request, upstream io.Reade
 	}
 	body, err := io.ReadAll(io.LimitReader(upstream, constants.MaxUpstreamBodyBytes))
 	if err != nil {
+		// The watchdog aborted a stalled upstream mid-body (#2322): the body
+		// is a fragment, so report 502 and let combo fallback rotate instead
+		// of writing a partial stream under an application/json header.
+		if errors.Is(err, proxy.ErrStreamStall) {
+			return proxy.UpstreamFailure(http.StatusBadGateway, stalledWhileBuffering)
+		}
 		return fmt.Errorf("read responses body: %w", err)
 	}
-	if armed, canFallback := proxy.ZeroContentProbe(req.Ctx); armed && proxy.IsZeroContentResponse(body) {
+	if armed, canFallback := proxy.ZeroContentProbe(req.Ctx); armed && proxy.IsFlakyResponse(body) {
 		if canFallback {
-			return &proxy.ZeroContentError{Body: body}
+			return proxy.FlakyResponseError(body)
 		}
-		// The last member of a combo serves its zero-content response normally (FR3).
+		// The last member of a combo serves its flaky response normally (FR3).
 	} else if err := proxy.EmptyUpstreamError(body); err != nil {
 		return err
 	}

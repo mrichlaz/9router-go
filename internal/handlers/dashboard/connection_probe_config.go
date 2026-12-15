@@ -177,7 +177,7 @@ var oauthProbeConfigs = map[string]oauthProbeConfig{
 		method:         http.MethodPost,
 		authHeader:     "Authorization",
 		authPrefix:     "Bearer ",
-		extraHeaders:   map[string]string{"Content-Type": "application/json", "originator": "codex_cli_rs", "User-Agent": providers.CodexCLIUserAgent, "version": providers.CodexCLIVersionHeader},
+		extraHeaders:   map[string]string{"Content-Type": "application/json", "originator": "codex_cli_rs", "User-Agent": codexProbeUA(), "version": providers.LiveCodexCLIVersion()},
 		body:           `{"model":"gpt-5.3-codex","input":[],"stream":false,"store":false}`,
 		acceptStatuses: []int{http.StatusBadRequest},
 		refreshable:    true,
@@ -252,6 +252,9 @@ var oauthProbeConfigs = map[string]oauthProbeConfig{
 	"devin":     {tokenExists: true},
 	"devin-cli": {tokenExists: true},
 	"agy-acp":   {tokenExists: true},
+	// opencode-acp drives the local OpenCode CLI: the credential is the
+	// CLI's own signed-in session, not a token on the connection.
+	"opencode-acp": {tokenExists: true},
 	"kimchi": {
 		url: kimchiProbeURL, method: http.MethodGet,
 		authHeader: "Authorization", authPrefix: "Bearer ",
@@ -290,3 +293,5 @@ var oauthProbeConfigs = map[string]oauthProbeConfig{
 		},
 	},
 }
+
+func codexProbeUA() string { ua, _ := providers.CodexIdentityHeaders(); return ua }

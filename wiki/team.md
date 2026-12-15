@@ -23,7 +23,7 @@ score.
       <p class="contrib-name"><a href="https://github.com/luqman-v1">Luqmannul Hakim</a></p>
       <p class="contrib-login">@luqman-v1</p>
       <p class="contrib-count">Backend Engineer with Positive Mental Attitude</p>
-      <p class="contrib-count">921 commits · repository owner</p>
+      <p class="contrib-count">993 commits · repository owner</p>
     </div>
   </div>
 
@@ -31,28 +31,28 @@ score.
     <img src="https://avatars.githubusercontent.com/u/64591494?v=4&s=200" alt="M Riyadh Azhar" loading="lazy" decoding="async" width="64" height="64" />
     <p class="contrib-name"><a href="https://github.com/mriazh">M Riyadh Azhar</a></p>
     <p class="contrib-login">@mriazh</p>
-    <p class="contrib-count">312 commits</p>
-  </div>
-
-  <div class="contrib-card">
-    <img src="https://avatars.githubusercontent.com/u/20932301?v=4&s=200" alt="Helmi Amirudin" loading="lazy" decoding="async" width="64" height="64" />
-    <p class="contrib-name"><a href="https://github.com/helmiau">Helmi Amirudin</a></p>
-    <p class="contrib-login">@helmiau</p>
-    <p class="contrib-count">164 commits</p>
+    <p class="contrib-count">315 commits</p>
   </div>
 
   <div class="contrib-card">
     <img src="https://avatars.githubusercontent.com/u/131765086?v=4&s=200" alt="Alexander Davin Kristanto" loading="lazy" decoding="async" width="64" height="64" />
     <p class="contrib-name"><a href="https://github.com/lw-xiong">Alexander Davin Kristanto</a></p>
     <p class="contrib-login">@lw-xiong</p>
-    <p class="contrib-count">137 commits</p>
+    <p class="contrib-count">270 commits</p>
+  </div>
+
+  <div class="contrib-card">
+    <img src="https://avatars.githubusercontent.com/u/20932301?v=4&s=200" alt="Helmi Amirudin" loading="lazy" decoding="async" width="64" height="64" />
+    <p class="contrib-name"><a href="https://github.com/helmiau">Helmi Amirudin</a></p>
+    <p class="contrib-login">@helmiau</p>
+    <p class="contrib-count">165 commits</p>
   </div>
 
   <div class="contrib-card">
     <img src="https://avatars.githubusercontent.com/u/121752948?v=4&s=200" alt="KunN21" loading="lazy" decoding="async" width="64" height="64" />
     <p class="contrib-name"><a href="https://github.com/KunN-21">KunN21</a></p>
     <p class="contrib-login">@KunN-21</p>
-    <p class="contrib-count">132 commits</p>
+    <p class="contrib-count">138 commits</p>
   </div>
 
   <div class="contrib-card">
@@ -91,6 +91,20 @@ score.
   </div>
 
   <div class="contrib-card">
+    <img src="https://avatars.githubusercontent.com/u/40638736?v=4&s=200" alt="Natan M." loading="lazy" decoding="async" width="64" height="64" />
+    <p class="contrib-name"><a href="https://github.com/Natan-M64">Natan M.</a></p>
+    <p class="contrib-login">@Natan-M64</p>
+    <p class="contrib-count">6 commits</p>
+  </div>
+
+  <div class="contrib-card">
+    <img src="https://avatars.githubusercontent.com/u/66246006?v=4&s=200" alt="Yi Zheng Wu" loading="lazy" decoding="async" width="64" height="64" />
+    <p class="contrib-name"><a href="https://github.com/forggy0113">Yi Zheng Wu</a></p>
+    <p class="contrib-login">@forggy0113</p>
+    <p class="contrib-count">6 commits</p>
+  </div>
+
+  <div class="contrib-card">
     <img src="https://avatars.githubusercontent.com/u/4449232?v=4&s=200" alt="Rafael Vieiras" loading="lazy" decoding="async" width="64" height="64" />
     <p class="contrib-name"><a href="https://github.com/rafaelvieiras">Rafael Vieiras</a></p>
     <p class="contrib-login">@rafaelvieiras</p>
@@ -108,13 +122,6 @@ score.
     <img src="https://avatars.githubusercontent.com/u/83304856?v=4&s=200" alt="ufw" loading="lazy" decoding="async" width="64" height="64" />
     <p class="contrib-name"><a href="https://github.com/blestafist">ufw</a></p>
     <p class="contrib-login">@blestafist</p>
-    <p class="contrib-count">4 commits</p>
-  </div>
-
-  <div class="contrib-card">
-    <img src="https://avatars.githubusercontent.com/u/66246006?v=4&s=200" alt="Yi Zheng Wu" loading="lazy" decoding="async" width="64" height="64" />
-    <p class="contrib-name"><a href="https://github.com/forggy0113">Yi Zheng Wu</a></p>
-    <p class="contrib-login">@forggy0113</p>
     <p class="contrib-count">4 commits</p>
   </div>
 
@@ -147,6 +154,13 @@ score.
   </div>
 
   <div class="contrib-card">
+    <img src="https://avatars.githubusercontent.com/u/31427850?v=4&s=200" alt="Imgbot" loading="lazy" decoding="async" width="64" height="64" />
+    <p class="contrib-name"><a href="https://github.com/ImgBotApp">Imgbot</a></p>
+    <p class="contrib-login">@ImgBotApp</p>
+    <p class="contrib-count">2 commits</p>
+  </div>
+
+  <div class="contrib-card">
     <img src="https://avatars.githubusercontent.com/u/39433121?v=4&s=200" alt="Ven" loading="lazy" decoding="async" width="64" height="64" />
     <p class="contrib-name"><a href="https://github.com/VenRoot">Ven</a></p>
     <p class="contrib-login">@VenRoot</p>
@@ -157,6 +171,13 @@ score.
     <img src="https://avatars.githubusercontent.com/u/98071117?v=4&s=200" alt="Alfiansa" loading="lazy" decoding="async" width="64" height="64" />
     <p class="contrib-name"><a href="https://github.com/fiandev">Alfiansa</a></p>
     <p class="contrib-login">@fiandev</p>
+    <p class="contrib-count">2 commits</p>
+  </div>
+
+  <div class="contrib-card">
+    <img src="https://avatars.githubusercontent.com/u/6052272?v=4&s=200" alt="Alan Mosko" loading="lazy" decoding="async" width="64" height="64" />
+    <p class="contrib-name"><a href="https://github.com/moskoweb">Alan Mosko</a></p>
+    <p class="contrib-login">@moskoweb</p>
     <p class="contrib-count">2 commits</p>
   </div>
 
@@ -203,13 +224,6 @@ score.
   </div>
 
   <div class="contrib-card">
-    <img src="https://avatars.githubusercontent.com/u/31427850?v=4&s=200" alt="Imgbot" loading="lazy" decoding="async" width="64" height="64" />
-    <p class="contrib-name"><a href="https://github.com/ImgBotApp">Imgbot</a></p>
-    <p class="contrib-login">@ImgBotApp</p>
-    <p class="contrib-count">1 commit</p>
-  </div>
-
-  <div class="contrib-card">
     <img src="https://avatars.githubusercontent.com/u/48348791?v=4&s=200" alt="Aldy" loading="lazy" decoding="async" width="64" height="64" />
     <p class="contrib-name"><a href="https://github.com/Xractz">Aldy</a></p>
     <p class="contrib-login">@Xractz</p>
@@ -248,6 +262,13 @@ score.
     <img src="https://avatars.githubusercontent.com/u/14534836?v=4&s=200" alt="Yi" loading="lazy" decoding="async" width="64" height="64" />
     <p class="contrib-name"><a href="https://github.com/haoyiyin">Yi</a></p>
     <p class="contrib-login">@haoyiyin</p>
+    <p class="contrib-count">1 commit</p>
+  </div>
+
+  <div class="contrib-card">
+    <img src="https://avatars.githubusercontent.com/u/358740457?v=4&s=200" alt="mybitlabs" loading="lazy" decoding="async" width="64" height="64" />
+    <p class="contrib-name"><a href="https://github.com/mybitlabs">mybitlabs</a></p>
+    <p class="contrib-login">@mybitlabs</p>
     <p class="contrib-count">1 commit</p>
   </div>
 
